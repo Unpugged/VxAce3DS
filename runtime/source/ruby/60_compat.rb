@@ -9,7 +9,19 @@ module Kernel
     end
   end
   def rgss_stop; loop { Graphics.update }; end
-  def load_script(file); eval(File.read(file), TOPLEVEL_BINDING, file); end
+  # Scripts allocate a lot while they define classes but free almost nothing, so collecting during
+  # a load is wasted time: GC is off while each script runs. Slow scripts are logged by name.
+  def load_script(file)
+    t = Graphics.__ms
+    was_off = GC.disable
+    begin
+      eval(File.read(file), TOPLEVEL_BINDING, file)
+    ensure
+      GC.enable unless was_off
+      dt = Graphics.__ms - t
+      print sprintf("slow script %s: %.0f ms\n", file, dt) if dt > 1000
+    end
+  end
   def require(name); __vxace_warn_once("require #{name}"); false; end
   def require_relative(name); require(name); end
 end

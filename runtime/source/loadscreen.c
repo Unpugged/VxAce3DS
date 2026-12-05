@@ -15,6 +15,11 @@
 #include "loadscreen.h"
 #include "log.h"
 
+#ifdef HAVE_MRUBY
+#include "rgss/ruby.h"
+void mrb_compat_cache_stats(unsigned* hits, unsigned* misses, uint64_t* compile_ms, uint64_t* load_ms);
+#endif
+
 #define LOADTIME_DIR "sdmc:/rpgcia/vxace3ds"
 
 /* Loading counts as done once the game runs this many frames in a row, each quickly. */
@@ -208,6 +213,14 @@ void loadscreen_frame(double script_ms)
 	if (took < 1000) took = 1000;
 	draw(took);
 	log_printf("Loading took %.1f s\n", took / 1000.0);
+#ifdef HAVE_MRUBY
+	ruby_loading_done();
+	unsigned hits = 0, misses = 0;
+	uint64_t compile_ms = 0, load_ms = 0;
+	mrb_compat_cache_stats(&hits, &misses, &compile_ms, &load_ms);
+	log_printf("Script cache: %u hits (%.1f s loading), %u compiled (%.1f s)\n",
+		hits, load_ms / 1000.0, misses, compile_ms / 1000.0);
+#endif
 
 	FILE* f = fopen(time_path, "w");
 	if (f) { fprintf(f, "%llu\n", (unsigned long long)took); fclose(f); }

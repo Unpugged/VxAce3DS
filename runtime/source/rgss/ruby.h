@@ -9,5 +9,8 @@
  */
 void ruby_run(void);
 
+/* The game has finished loading (loadscreen.c): put the garbage collector back to its normal pace. */
+void ruby_loading_done(void);
+
 /* Folder that game file writes (saves) go to; set before ruby_run. */
 void rgss_set_save_dir(const char* dir);

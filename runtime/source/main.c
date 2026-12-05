@@ -30,6 +30,8 @@ u32 __stacksize__ = 1024 * 1024;
 /* Compiled Ruby is kept here so later launches skip compiling (mruby_compat.c). */
 #define BYTECODE_CACHE_PATH "sdmc:/rpgcia/vxace3ds/cache"
 void mrb_compat_set_cache_dir(const char* dir);
+void mrb_compat_set_clock(uint64_t (*ms_clock)(void));
+static uint64_t ms_clock(void) { return osGetTime(); }
 #endif
 
 #ifndef HAVE_MRUBY
@@ -134,6 +136,7 @@ int main(int argc, char** argv)
 			rgss_set_game_root(root);
 			log_printf("Game: %s\n", rgss_game_root);
 		}
+		mrb_compat_set_clock(ms_clock);
 		if (savepath_make_dirs(BYTECODE_CACHE_PATH)) mrb_compat_set_cache_dir(BYTECODE_CACHE_PATH);
 		else log_printf("Warning: couldn't create %s (scripts will be compiled every launch)\n", BYTECODE_CACHE_PATH);
 		loadscreen_start();
