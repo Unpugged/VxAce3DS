@@ -1,0 +1,242 @@
+POSSIBLE ISSUES AND UPGRADES
+VxAce3DS (VX Ace -> New 3DS) and RpgCiaBuilder
+Started 2026-12-03. Add to this whenever something is deferred, guessed at, or found broken.
+
+======================================================================
+PLANNED UPGRADES
+======================================================================
+
+[U1] Try MRI (CRuby 1.9) as the Ruby engine after mruby
+  - Decision 2026-12-03: build on mruby first, try MRI later.
+  - Why: VX Ace ships Ruby 1.9.2. MRI behaves exactly like the games expect.
+    mruby is smaller and faster to start, but only mostly compatible.
+  - Keep the RGSS layer (Bitmap, Sprite, Window, Tilemap, Audio, ...)
+    independent of the Ruby engine, so swapping only touches the bindings.
+  - Compare the two on: boot time, RAM use, frame rate on a busy map, and
+    how many of the test games reach the title screen and the first map.
+  - MRI concerns: a large binary; its parser must ship on the console; real
+    threads need a pthread layer over libctru threads; GC pauses.
+
+[U2] Movie playback (Graphics.play_movie)
+  - First version: skip movies (play_movie returns immediately).
+  - Later: the converter re-encodes .ogv to something cheap to decode on the
+    3DS (MJPEG at 400x240, or the hardware MVD decoder on New 3DS for H.264).
+  - Used by BLACK SOULS, BLACK SOULS II, LonaRPG.
+
+[U3] Wide mode (800x240 top screen)
+  - Doubles horizontal detail; helps text readability at 39-62% scale.
+  - Doesn't work on the original 2DS.
+
+[U4] Bottom-screen magnifier / touch menu
+  - Show a zoomed region of the game (around the cursor or message box)
+    on the bottom screen, or use it for menu shortcuts.
+
+[U5] Converter: re-encode audio
+  - Downmix and resample OGG to save space and CPU (32 kHz mono for SE/BGS?).
+  - Convert the "other" audio formats the analyzer found (to check what they
+    are: probably .mp3 or .m4a).
+
+[U6] Converter: shrink and tile images
+  - Split images larger than 1024 px into GPU-sized tiles ahead of time.
+  - Optionally pre-scale huge parallaxes and pictures to the real output
+    size, since they're shown at about 50% anyway.
+
+[U7] Old 3DS support
+  - Not planned. 268 MHz and 64 MB are very likely too little for Ruby-heavy
+    VX Ace games. Re-check once the runtime exists and can be measured.
+
+======================================================================
+KNOWN ISSUES / RISKS (mruby runtime)
+======================================================================
+
+[R1] No real threads in mruby
+  - Thread.new gets a cooperative shim (a Fiber stepped once per frame).
+    Code that blocks inside a thread (sleep loops, waiting on a Queue)
+    may need special handling.
+  - Seen in: LonaRPG (Scene_MapTitle).
+
+[R2] eval of strings at runtime
+  - Needs the mruby compiler on the console (mruby-compiler gem). This
+    costs RAM and is slow on large inputs.
+  - LonaRPG evals ~1,250 .rb files at startup. The converter should
+    precompile those files and replace the loader script, rather than
+    eval'ing them on the 3DS.
+  - Princess & Conquest also evals strings (Sapphire Action System, victor).
+
+[R3] Ruby 1.9 vs mruby differences that may bite game scripts
+  - String encodings: mruby treats strings as UTF-8 bytes; force_encoding
+    and encode are limited.
+  - Regexp: needs a gem (Onigmo-based), with syntax differences possible.
+  - Integer division and Float formatting edge cases, Hash ordering (fine),
+    method_missing / respond_to_missing? details, __method__, ObjectSpace.
+  - The "Kernel#rand / srand" sequence differs from MRI, so random
+    battle results won't match PC (harmless).
+  - Each one found in a real game should be logged here.
+
+[R4] Marshal must round-trip exactly
+  - Saves (Save##.rvdata2) must load on 3DS from PC, and ideally back.
+  - Written in C; test against MarshalReader.cs and real save files.
+
+[R5] Win32API calls
+  - Stubs cover the calls in NativeCallCatalog.cs. Unknown calls return 0
+    and are logged.
+  - Raw memory tricks (RtlMoveMemory etc., used by LonaRPG's BitmapExport
+    and Console scripts) can't be emulated generically. Those scripts need
+    replacing with patched versions.
+  - DL/Fiddle (LonaRPG Hime_AllKey, P&C Screenshot Map): patch the script
+    out.
+  - Custom DLLs: BitmapChanger_Optimization.dll (LonaRPG mods) does real
+    work and needs a Ruby/C reimplementation if the mod is used.
+
+[R6] Memory
+  - Decoded images if all loaded at once: 0.9 GB (BLACK SOULS) up to
+    23 GB (P&C). Needs on-demand loading with an LRU texture cache.
+  - Games that keep many big Bitmaps alive themselves may still run out.
+
+[R7] Bitmap CPU effects are slow
+  - blur, radial_blur, snap_to_bitmap, per-pixel get/set_pixel loops.
+  - Use a cheap approximation for blur and cache the results.
+
+[R8] Screen scale and readability
+  - 544x416 -> 58%, 640x480 -> 50%, 800x608 -> 39% on the 400x240 top
+    screen. P&C's text may be unreadable without wide mode (U3) or the
+    magnifier (U4).
+
+[R9] mruby's build needs Ruby on the PC
+  - mruby 4.x removed the option to build without "presym" (symbol
+    tables generated by its rake build), so a custom build script isn't
+    practical.
+  - We use a portable Ruby (RubyInstaller 4.0.10 7z) in runtime\tools\ruby,
+    with no system install. runtime\build_mruby.cmd builds the host mrbc
+    with MSVC and libmruby.a with devkitARM.
+  - The 3DS build of mruby itself hasn't been run yet, so expect a round
+    of fixes for newlib/devkitARM quirks (mruby-time, mruby-sleep,
+    mruby-random are the likely ones).
+
+[R12] mruby-task (cooperative threads) has no 3DS port
+  - It ships posix/win/glib backends only. A 3DS backend needs a tick
+    source (an svcCreateTimer, or one tick per Graphics.update) and could
+    then become the Thread shim for R1.
+
+[R13] (Resolved 2026-12-03) Binding code compiled and runs
+  - mruby built for host and 3DS. The runtime links it and boots in
+    Azahar at 60 fps: the mruby self-test runs and the error reporting
+    works.
+  - mruby needed one local patch (Windows path bug); see
+    runtime\third_party\PATCHES.md.
+  - The 3DS mruby build gives 263 printf-format warnings. They're
+    harmless: int32_t is "long" in devkitARM, the same size as int.
+
+[R14] Only tested in Azahar so far
+  - Real hardware may differ: timing, memory, and the New 3DS speed
+    boost (Azahar runs everything at full speed).
+  - Azahar runs at about 45% speed for the first few seconds while it
+    compiles shaders; after that the sprite test holds 60 fps.
+  - The runtime logs frame timing every 300 frames ("frame ms: script /
+    draw / wait"). Use it on hardware to see where time goes.
+
+[R15] devkitPro's MSYS shell still points at the old install folder
+  - devkitPro moved from C:\Modding\devkitPro to C:\Modding\3ds\devkitPro,
+    but C:\Modding\3ds\devkitPro\msys2\etc\fstab still mounts
+    /opt/devkitpro from the old path.
+  - Our builds work around it by passing DEVKITPRO=/c/Modding/3ds/devkitPro.
+    Other devkitPro projects will break until the fstab line is updated
+    (or devkitPro is reinstalled).
+
+[R16] "'vswhere.exe' is not recognized" message during the mruby build
+  - It comes from inside Visual Studio's vcvars64.bat and is harmless: the
+    build finds MSVC anyway. It's probably caused by a cmd AutoRun
+    setting that changes folder.
+
+[R17] Kernel#puts / print / p are our own (runtime prelude)
+  - mruby 4.x keeps them in mruby-io, which the 3DS build leaves out.
+    They write to the bottom screen and log.txt. On PC, RGSS's p/print
+    show a message box instead.
+
+[R18] RGSS features drawn approximately or not yet (logged once as "[not yet supported]")
+  - Tone gray (desaturation) isn't applied; red/green/blue tone is.
+  - Sprite#tone, Sprite wave effect, Bitmap#radial_blur (approximated).
+  - Graphics.transition with an image falls back to a plain fade.
+  - Graphics.snap_to_bitmap returns a black image (no GPU read-back yet).
+    Menus that blur the map behind them will show black instead.
+  - Viewport tone/color tint everything inside the viewport's rectangle,
+    including what's behind it (the same as mkxp does).
+
+[R19] Text and sound are placeholders
+  - Bitmap#draw_text draws nothing yet; text_size is an estimate.
+  - Audio accepts every call and plays nothing.
+
+[R20] File name case
+  - Windows games refer to files in any case ("Graphics/System/window");
+    the 3DS RomFS is case-sensitive. The converter should store names in
+    lower case and the runtime should look them up in lower case.
+
+[R21] Game files and saves
+  - Scripts see the game folder as RomFS plus the save folder. Reads try
+    the save folder first; every write goes to the save folder.
+  - Dir.glob only handles wildcards in the last part of a path.
+  - Zlib::Deflate writes valid but uncompressed data (stored blocks).
+  - Marshal output is byte-identical to MRI's on the test data, so saves
+    should move between PC and 3DS. Not tested yet with a real save file.
+
+[R22] mruby build defines must match
+  - Gems add defines to the libmruby build (MRB_USE_BIGINT and others).
+    The runtime Makefile repeats them (MRUBY_DEFINES). If gems are added
+    to mruby_config\3ds.rb, check their mrbgem.rake and update that list,
+    or the runtime silently misreads mruby values.
+
+[R10] Third-party libraries
+  - libpng/zlib/freetype/tremor aren't installed as 3DS portlibs.
+  - Plan: use the single-file stb libraries (stb_image, stb_vorbis,
+    stb_truetype) vendored into the runtime. Alternatives: install
+    3ds-libpng / 3ds-freetype / 3ds-libvorbisidec with dkp-pacman.
+  - stb_vorbis decodes with floats: check CPU cost against tremor.
+
+[R11] Damaged files in games
+  - LonaRPG ships 2 PNGs with corrupted headers (a text-mode line-ending
+    conversion). They fail on PC too. The runtime must not crash on them:
+    show a blank bitmap and log.
+
+======================================================================
+UNVERIFIED (RpgCiaBuilder, RPG Maker 2000/2003)
+======================================================================
+
+[V1] The real makerom, bannertool and EasyRPG ELF were never run. All
+     testing used stub tools.
+[V2] The EasyRPG save-path patch (tools/easyrpg-rpgcia-savepath.patch)
+     applies cleanly but has never been compiled. devkitPro is now
+     available at C:\Modding\3ds\devkitPro, so this can be done.
+[V3] The New 3DS memory-mode presets haven't been tested on hardware.
+
+======================================================================
+ANALYZER LIMITATIONS
+======================================================================
+
+[A1] Win32API calls that build the DLL/function name at runtime can't be
+     classified (except Steam ones, which are recognised).
+[A2] Feature detection uses regexes over comment-stripped code. Strings
+     that look like code, or unusual formatting, can give false hits or
+     misses.
+[A3] "Custom" means "section name isn't one of the RPG Maker defaults".
+     A renamed or edited default section counts as custom; an edited
+     default section keeping its name counts as default.
+
+Runtime load time (LonaRPG on Azahar, Dec 2026)
+- DONE (Dec 5 2026) Bytecode cache (sdmc:/rpgcia/vxace3ds/cache, mruby_compat.c)
+  used to grow forever (575 files after the first run, 587 after the second).
+  It is now emptied at startup when the runtime build changes (cache/build.txt
+  stores the build stamp) or when it holds over 3000 files. One session
+  stores at most 1500 new entries.
+- Still slow at startup: JSON loading (~110 s; needs a native parser or
+  converting to Marshal at build time), preloading maps (~6 s each,
+  mostly unmarshal), portrait JSON (~45 s), and a 16 s gap in MODS loading.
+- Frame time is about 400 ms of Ruby. The slow parts are Sprite_Character#update,
+  update_src_rect and Game_Event#update. VxProf logging is still on.
+- No CIA output yet: packaging needs makerom, which hasn't been downloaded.
+
+CIA packaging (2026-12-04)
+- tools/make_cia.sh builds vxace3ds.cia with makerom (C:\Modding\3ds\makerom). tools/run_cia.ps1 installs it in Azahar and boots it.
+- Verified: installs and runs LonaRPG from sdmc:/vxace3ds/lona; gets 124 MB on New 3DS (SystemModeExt).
+- No banner yet (HOME Menu shows none): needs bannertool or a hand-built CBMD + BCWAV.
+- The game is still read from the SD card (GameRoot in romfs/rpgcia.ini). Embedding the game in the CIA's RomFS is next for the converter; LonaRPG is 765 MB.
+- Unique ID is fixed at 0xFA3CE: the converter must pick a different one per game.

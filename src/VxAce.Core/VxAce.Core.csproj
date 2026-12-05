@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    PC-side half of the VX Ace → 3DS converter: reads RGSS3A archives, Ruby Marshal data and
+    scripts, and analyses how much of a game a 3DS runtime would have to support.
+    Reuses RpgCiaBuilder.Core for shared helpers (INI/text decoding, image headers, CIA packaging later).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>VxAce.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\RpgCiaBuilder\src\RpgCiaBuilder.Core\RpgCiaBuilder.Core.csproj" />
+  </ItemGroup>
+
+</Project>

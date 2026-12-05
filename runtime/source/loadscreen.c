@@ -1,0 +1,220 @@
+/* Bottom-screen loading banner (see loadscreen.h).
+ *
+ * The bottom console is split: rows 0-9 hold a banner, rows 10-29 keep the scrolling log. A small
+ * thread redraws the elapsed time and a progress bar a few times a second, writing pixels straight
+ * into the banner's part of the framebuffer; it never touches console state, so it can't race with
+ * the log. The bar's length comes from how long the previous launch of this game took to load
+ * (sdmc:/rpgcia/vxace3ds/loadtime-<title id>.txt); the first launch shows a sliding block instead.
+ *
+ * Cost: one 4 KB thread stack and a few statics, and the thread exits once loading is done. */
+
+#include <3ds.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "loadscreen.h"
+#include "log.h"
+
+#define LOADTIME_DIR "sdmc:/rpgcia/vxace3ds"
+
+/* Loading counts as done once the game runs this many frames in a row, each quickly. */
+#define DONE_FRAMES   60
+#define FAST_FRAME_MS 100.0
+
+/* Banner layout, in pixels, on the 320x240 bottom screen (rows 0-9 of the console = y 0-79). */
+#define TEXT_Y   40
+#define BAR_X    16
+#define BAR_Y    56
+#define BAR_W    288
+#define BAR_H    12
+#define RULE_Y   76
+
+#define RGB565(r, g, b) (u16)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
+#define COL_BG     RGB565(0, 0, 0)
+#define COL_TEXT   RGB565(200, 200, 200)
+#define COL_BORDER RGB565(120, 120, 120)
+#define COL_FILL   RGB565(80, 200, 120)
+#define COL_RULE   RGB565(70, 70, 70)
+
+static PrintConsole banner;
+static Thread thread;
+static volatile bool running;
+static bool active;            /* between start and done/stop */
+static u64 t_start;            /* osGetTime() at start */
+static u64 expected_ms;        /* 0 = no estimate yet */
+static char time_path[64];
+static int fast_frames;
+static u64 streak_start;
+
+static inline void put(u16* fb, int x, int y, u16 c)
+{
+	if ((unsigned)x < 320 && (unsigned)y < 240) fb[x * 240 + (239 - y)] = c;
+}
+
+static void fill(u16* fb, int x, int y, int w, int h, u16 c)
+{
+	for (int i = x; i < x + w; i++)
+		for (int j = y; j < y + h; j++) put(fb, i, j, c);
+}
+
+/* Draw text with the console's own 8x8 font. */
+static void text(u16* fb, int x, int y, const char* s, u16 c)
+{
+	const ConsoleFont* f = &banner.font;
+	for (; *s; s++, x += 8)
+	{
+		int ch = (u8)*s - f->asciiOffset;
+		if (ch < 0 || ch >= f->numChars) continue;
+		const u8* g = f->gfx + 8 * ch;
+		for (int row = 0; row < 8; row++)
+			for (int col = 0; col < 8; col++)
+				if (g[row] & (0x80 >> col)) put(fb, x + col, y + row, c);
+	}
+}
+
+static void fmt_time(char* out, size_t n, u64 ms)
+{
+	u64 s = ms / 1000;
+	snprintf(out, n, "%llu:%02llu", s / 60, s % 60);
+}
+
+/* Redraw the status line and bar. done_ms != 0 draws the finished state. */
+static void draw(u64 done_ms)
+{
+	u16* fb = banner.frameBuffer;
+	u64 now = osGetTime() - t_start;
+	char line[64], a[24], b[24];
+
+	fill(fb, 0, TEXT_Y, 320, 8, COL_BG);
+	if (done_ms)
+	{
+		fmt_time(a, sizeof(a), done_ms);
+		snprintf(line, sizeof(line), " Loaded in %s. Have fun!", a);
+	}
+	else if (!expected_ms)
+	{
+		fmt_time(a, sizeof(a), now);
+		snprintf(line, sizeof(line), " %s elapsed (first run: timing it)", a);
+	}
+	else if (now < expected_ms)
+	{
+		fmt_time(a, sizeof(a), now);
+		fmt_time(b, sizeof(b), expected_ms - now);
+		snprintf(line, sizeof(line), " %s elapsed, about %s left", a, b);
+	}
+	else
+	{
+		fmt_time(a, sizeof(a), now);
+		snprintf(line, sizeof(line), " %s, taking longer than last time", a);
+	}
+	text(fb, 0, TEXT_Y, line, COL_TEXT);
+
+	/* Border, then the inside. */
+	fill(fb, BAR_X, BAR_Y, BAR_W, BAR_H, COL_BORDER);
+	fill(fb, BAR_X + 1, BAR_Y + 1, BAR_W - 2, BAR_H - 2, COL_BG);
+	int iw = BAR_W - 4, ix = BAR_X + 2, iy = BAR_Y + 2, ih = BAR_H - 4;
+	if (done_ms) fill(fb, ix, iy, iw, ih, COL_FILL);
+	else if (expected_ms)
+	{
+		u64 w = now * iw / expected_ms;
+		if (w > (u64)iw * 99 / 100) w = (u64)iw * 99 / 100;
+		fill(fb, ix, iy, (int)w, ih, COL_FILL);
+	}
+	else
+	{
+		/* No estimate: a block slides across. */
+		const int bw = 48;
+		int pos = (int)((now / 8) % (u64)(iw + bw)) - bw;
+		int x0 = pos < 0 ? 0 : pos, x1 = pos + bw > iw ? iw : pos + bw;
+		if (x1 > x0) fill(fb, ix + x0, iy, x1 - x0, ih, COL_FILL);
+	}
+
+	fill(fb, 0, RULE_Y, 320, 2, COL_RULE);
+	GSPGPU_FlushDataCache(fb, 320 * 240 * sizeof(u16));
+}
+
+static void thread_main(void* arg)
+{
+	(void)arg;
+	while (running)
+	{
+		draw(0);
+		svcSleepThread(200 * 1000000LL);
+	}
+}
+
+void loadscreen_start(void)
+{
+	/* consoleSelect returns the previously selected console: that's the log console. */
+	PrintConsole* logc = consoleSelect(&banner);
+	consoleSelect(logc);
+	if (!logc || !logc->frameBuffer) return;
+
+	banner = *logc;
+	consoleSetWindow(&banner, 0, 0, 40, 10);
+	consoleSetWindow(logc, 0, 10, 40, 20);
+
+	consoleSelect(&banner);
+	printf("\x1b[2J");
+	printf("\n Loading all the files into memory.\n");
+	printf(" This will take a while, go grab a\n");
+	printf(" snack or something.\n");
+	consoleSelect(logc);
+	printf("\x1b[2J");
+
+	u64 tid = 0;
+	APT_GetProgramID(&tid);
+	snprintf(time_path, sizeof(time_path), LOADTIME_DIR "/loadtime-%016llX.txt", tid);
+	expected_ms = 0;
+	FILE* f = fopen(time_path, "r");
+	if (f)
+	{
+		unsigned long long v = 0;
+		if (fscanf(f, "%llu", &v) == 1) expected_ms = v;
+		fclose(f);
+	}
+
+	t_start = osGetTime();
+	fast_frames = 0;
+	active = true;
+	running = true;
+
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	/* One step more urgent than the main thread, so it gets to draw while the loader hogs the CPU. */
+	thread = threadCreate(thread_main, NULL, 4 * 1024, prio > 0x18 ? prio - 1 : prio, -2, false);
+	if (!thread) { running = false; draw(0); }
+}
+
+static void stop_thread(void)
+{
+	if (!thread) return;
+	running = false;
+	threadJoin(thread, U64_MAX);
+	threadFree(thread);
+	thread = NULL;
+}
+
+void loadscreen_frame(double script_ms)
+{
+	if (!active) return;
+	if (script_ms >= FAST_FRAME_MS) { fast_frames = 0; return; }
+	if (fast_frames++ == 0) streak_start = osGetTime();
+	if (fast_frames < DONE_FRAMES) return;
+
+	active = false;
+	stop_thread();
+	u64 took = streak_start - t_start;
+	if (took < 1000) took = 1000;
+	draw(took);
+	log_printf("Loading took %.1f s\n", took / 1000.0);
+
+	FILE* f = fopen(time_path, "w");
+	if (f) { fprintf(f, "%llu\n", (unsigned long long)took); fclose(f); }
+}
+
+void loadscreen_stop(void)
+{
+	active = false;
+	stop_thread();
+}

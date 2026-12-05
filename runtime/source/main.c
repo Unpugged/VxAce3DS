@@ -1,0 +1,153 @@
+#include <3ds.h>
+#include <stdio.h>
+
+#include "heap.h"
+#include "loadscreen.h"
+#include "log.h"
+#include "savepath.h"
+#include "rgss/files.h"
+#include "rgss/graphics.h"
+#include "rgss/input.h"
+#include "rgss/ruby.h"
+#ifdef HAVE_MRUBY
+#include "rgss/audio.h"
+#endif
+
+/* libctru gives the linear (GPU) heap 32 MB by default and the rest to malloc. Only GPU textures,
+ * vertex buffers and framebuffers live in linear memory, and games use far less of it than of the
+ * main heap, which holds every bitmap's pixels and all Ruby objects. */
+u32 __ctru_linear_heap_size = 12 * 1024 * 1024;
+
+/* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
+u32 __ctru_heap_size = 0;
+
+/* libctru's default main-thread stack is 32 KB; mruby calls back into C (Marshal, _load,
+ * nested method calls from C) and recurses on deep data, so give it room. */
+u32 __stacksize__ = 1024 * 1024;
+
+#ifdef HAVE_MRUBY
+/* Compiled Ruby is kept here so later launches skip compiling (mruby_compat.c). */
+#define BYTECODE_CACHE_PATH "sdmc:/rpgcia/vxace3ds/cache"
+void mrb_compat_set_cache_dir(const char* dir);
+#endif
+
+#ifndef HAVE_MRUBY
+/* Without mruby: exercise graphics and input so the toolchain and hardware path can be checked. */
+static void test_shell(void)
+{
+	log_printf("mruby isn't built yet: test shell.\n");
+	log_printf("Buttons light up on the top screen.\nSTART quits.\n\n");
+	while (graphics_update())
+	{
+		input_update();
+		for (int k = 1; k < RGSS_KEY_MAX; k++)
+			if (input_trigger(k)) log_printf("%s pressed (dir8 = %d)\n", input_key_name(k), input_dir8());
+		if (hidKeysDown() & KEY_START) break;
+	}
+}
+#endif
+
+/* Leave errors readable on the bottom screen until the player presses a button. */
+static void wait_for_button(void)
+{
+	log_printf("\nPress any button to exit.\n");
+	log_flush();
+	while (aptMainLoop())
+	{
+		hidScanInput();
+		if (hidKeysDown()) break;
+		gspWaitForVBlank();
+	}
+}
+
+/* Fill the top screen with one colour (both buffers) and show it. Used only at start-up, before
+ * graphics_init, so a console that never reaches the game still shows how far it got. */
+static void boot_colour(u8 r, u8 g, u8 b)
+{
+	for (int pass = 0; pass < 2; pass++)
+	{
+		u16 w, h;
+		u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
+		for (u32 i = 0; i < (u32)w * h; i++) { fb[i * 3] = b; fb[i * 3 + 1] = g; fb[i * 3 + 2] = r; }
+		gfxFlushBuffers();
+		gfxSwapBuffers();
+		gspWaitForVBlank();
+	}
+}
+
+/* Print a start-up step and put it on screen right away: the bottom console only shows once
+ * buffers are swapped, and a stall before the first game frame would otherwise hide it. */
+static void boot_step(const char* what)
+{
+	log_printf("%s\n", what);
+	log_flush();
+	gfxFlushBuffers();
+	gfxSwapBuffers();
+}
+
+int main(int argc, char** argv)
+{
+	osSetSpeedupEnable(true);   /* 804 MHz + L2 cache on New 3DS */
+	gfxInitDefault();
+	boot_colour(0x20, 0x20, 0x60);   /* dark blue top screen: main() is running */
+	consoleInit(GFX_BOTTOM, NULL);
+	boot_step("VxAce3DS starting...");
+	bool logging = log_init();
+
+	log_printf("VxAce3DS runtime (built " __DATE__ " " __TIME__ ")\n");
+	if (!logging) boot_step("Warning: can't write sdmc:/rpgcia/vxace3ds/log.txt");
+	if (__ctru_linear_heap_size < heap_linear_wanted)
+		log_printf("Warning: only %lu KB of linear memory (wanted %lu KB)\n",
+			__ctru_linear_heap_size / 1024, heap_linear_wanted / 1024);
+
+	bool is_new = false;
+	APT_CheckNew3DS(&is_new);
+	if (!is_new) log_printf("Warning: this is not a New 3DS. VX Ace games will run very slowly.\n");
+
+	log_printf("Memory: heap %lu KB mapped (grows on demand), linear %lu KB, %lu KB free\n",
+		(unsigned long)(heap_mapped() / 1024), __ctru_linear_heap_size / 1024,
+		(unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024));
+
+	boot_step("Opening game data...");
+	Result rc = romfsInit();
+	if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
+
+	char saves[256];
+	if (savepath_resolve(saves, sizeof(saves))) log_printf("Saves: %s\n", saves);
+	else log_printf("Warning: couldn't create save folder %s\n", saves);
+
+	boot_step("Starting graphics...");
+	bool ok = graphics_init();
+	if (!ok)
+	{
+		log_printf("Graphics init failed.\n");
+		wait_for_button();
+	}
+	else
+	{
+#ifdef HAVE_MRUBY
+		rgss_set_save_dir(saves);
+		char root[256];
+		if (manifest_get("GameRoot", root, sizeof(root)))
+		{
+			rgss_set_game_root(root);
+			log_printf("Game: %s\n", rgss_game_root);
+		}
+		if (savepath_make_dirs(BYTECODE_CACHE_PATH)) mrb_compat_set_cache_dir(BYTECODE_CACHE_PATH);
+		else log_printf("Warning: couldn't create %s (scripts will be compiled every launch)\n", BYTECODE_CACHE_PATH);
+		loadscreen_start();
+		ruby_run();
+		loadscreen_stop();
+		audio_shutdown();
+		if (aptMainLoop()) wait_for_button();
+#else
+		test_shell();
+#endif
+		graphics_exit();
+	}
+
+	if (R_SUCCEEDED(rc)) romfsExit();
+	log_exit();
+	gfxExit();
+	return 0;
+}

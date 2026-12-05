@@ -1,0 +1,201 @@
+/* Big allocations get their own pages.
+ *
+ * newlib's malloc carves everything out of one contiguous heap. A VX Ace game churns through
+ * multi-megabyte image buffers among millions of small Ruby objects, and after a while the heap
+ * is half empty yet has no hole big enough for the next image. So malloc, calloc, realloc and free
+ * are wrapped (the linker's --wrap): blocks of BIG_MIN bytes or more are mapped page by page with
+ * svcControlMemory in the address space after the malloc heap's reservation (heap.c), and freeing one returns its pages
+ * to the system. Physical memory never fragments; only addresses can, and there are more of those
+ * than memory. Small blocks, and big ones when no pages are left, still come from the heap. */
+
+#include <3ds.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "heap.h"
+#include "pagealloc.h"
+
+void* __real_malloc(size_t size);
+void* __real_calloc(size_t n, size_t size);
+void* __real_realloc(void* p, size_t size);
+void __real_free(void* p);
+
+#define PAGE 0x1000u
+#define BIG_MIN (128u * 1024)
+#define HEADER 16u              /* keeps the 8-byte alignment malloc promises, and then some */
+#define AREA_END 0x10000000u    /* end of the kernel's heap area */
+#define MAX_PAGES ((AREA_END - OS_HEAP_AREA_BEGIN) / PAGE)
+
+static u32 area_begin, area_pages;
+static uint32_t used_map[MAX_PAGES / 32];   /* one bit per page of address space */
+static size_t mapped_bytes, peak_bytes;
+static LightLock lock;
+static bool ready;
+
+static bool page_used(u32 i) { return used_map[i >> 5] & (1u << (i & 31)); }
+static void mark(u32 first, u32 n, bool used)
+{
+	for (u32 i = first; i < first + n; i++)
+		if (used) used_map[i >> 5] |= 1u << (i & 31);
+		else used_map[i >> 5] &= ~(1u << (i & 31));
+}
+
+static void init(void)
+{
+	LightLock_Init(&lock);
+	area_begin = OS_HEAP_AREA_BEGIN + HEAP_RESERVE;
+	area_pages = area_begin < AREA_END ? (AREA_END - area_begin) / PAGE : 0;
+	ready = true;
+}
+
+static bool in_area(const void* p)
+{
+	u32 a = (u32)(uintptr_t)p;
+	return ready && a >= area_begin && a < area_begin + area_pages * PAGE;
+}
+
+/* First run of n free pages, or -1. */
+static int find_run(u32 n)
+{
+	u32 run = 0;
+	for (u32 i = 0; i < area_pages; i++)
+	{
+		if ((i & 31) == 0 && used_map[i >> 5] == 0xFFFFFFFFu) { run = 0; i += 31; continue; }
+		if (page_used(i)) { run = 0; continue; }
+		if (++run == n) return (int)(i + 1 - n);
+	}
+	return -1;
+}
+
+static bool map_pages(u32 first, u32 n)
+{
+	u32 out;
+	if (R_FAILED(svcControlMemory(&out, area_begin + first * PAGE, 0, n * PAGE, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+		return false;
+	mark(first, n, true);
+	mapped_bytes += n * PAGE;
+	if (mapped_bytes > peak_bytes) peak_bytes = mapped_bytes;
+	return true;
+}
+
+static void unmap_pages(u32 first, u32 n)
+{
+	u32 out;
+	svcControlMemory(&out, area_begin + first * PAGE, 0, n * PAGE, MEMOP_FREE, 0);
+	mark(first, n, false);
+	mapped_bytes -= n * PAGE;
+}
+
+static u32 pages_for(size_t size) { return (u32)((size + HEADER + PAGE - 1) / PAGE); }
+
+/* The header holds the block's page count. */
+static u32* header_of(void* p) { return (u32*)((uint8_t*)p - HEADER); }
+static u32 first_page_of(void* p) { return ((u32)(uintptr_t)p - HEADER - area_begin) / PAGE; }
+
+static void* big_alloc(size_t size)
+{
+	if (!ready) init();
+	if (size > AREA_END) return NULL;
+	u32 n = pages_for(size);
+	LightLock_Lock(&lock);
+	void* r = NULL;
+	int first = find_run(n);
+	if (first >= 0 && map_pages((u32)first, n))
+	{
+		u32* h = (u32*)(uintptr_t)(area_begin + (u32)first * PAGE);
+		h[0] = n;
+		r = (uint8_t*)h + HEADER;
+	}
+	LightLock_Unlock(&lock);
+	return r;
+}
+
+static void big_free(void* p)
+{
+	LightLock_Lock(&lock);
+	unmap_pages(first_page_of(p), header_of(p)[0]);
+	LightLock_Unlock(&lock);
+}
+
+/* Resize in place if the block already has room or the pages after it are free. */
+static bool big_resize(void* p, size_t size)
+{
+	u32 have = header_of(p)[0], want = pages_for(size), first = first_page_of(p);
+	if (want == have) return true;
+	bool ok = true;
+	LightLock_Lock(&lock);
+	if (want < have) unmap_pages(first + want, have - want);
+	else
+	{
+		for (u32 i = first + have; i < first + want; i++)
+			if (i >= area_pages || page_used(i)) { ok = false; break; }
+		ok = ok && map_pages(first + have, want - have);
+	}
+	if (ok) header_of(p)[0] = want;
+	LightLock_Unlock(&lock);
+	return ok;
+}
+
+static size_t usable(void* p) { return header_of(p)[0] * PAGE - HEADER; }
+
+void* __wrap_malloc(size_t size)
+{
+	if (size >= BIG_MIN)
+	{
+		void* p = big_alloc(size);
+		if (p) return p;
+	}
+	return __real_malloc(size);
+}
+
+void* __wrap_calloc(size_t n, size_t size)
+{
+	if (size && n > SIZE_MAX / size) return NULL;
+	size_t bytes = n * size;
+	if (bytes >= BIG_MIN)
+	{
+		void* p = big_alloc(bytes);
+		if (p) { memset(p, 0, bytes); return p; }
+	}
+	return __real_calloc(n, size);
+}
+
+void __wrap_free(void* p)
+{
+	if (!p) return;
+	if (in_area(p)) big_free(p);
+	else __real_free(p);
+}
+
+void* __wrap_realloc(void* p, size_t size)
+{
+	if (!p) return __wrap_malloc(size);
+	if (size == 0) { __wrap_free(p); return NULL; }
+	if (in_area(p))
+	{
+		if (size >= BIG_MIN && big_resize(p, size)) return p;
+		void* r = __wrap_malloc(size);
+		if (!r) return NULL;
+		size_t keep = usable(p);
+		memcpy(r, p, keep < size ? keep : size);
+		big_free(p);
+		return r;
+	}
+	if (size >= BIG_MIN)
+	{
+		/* Growing past the threshold: move to pages. */
+		void* r = big_alloc(size);
+		if (r)
+		{
+			size_t keep = malloc_usable_size(p);
+			memcpy(r, p, keep < size ? keep : size);
+			__real_free(p);
+			return r;
+		}
+	}
+	return __real_realloc(p, size);
+}
+
+size_t pagealloc_mapped(void) { return mapped_bytes; }
+size_t pagealloc_peak(void) { return peak_bytes; }

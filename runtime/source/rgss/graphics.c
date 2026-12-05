@@ -1,0 +1,470 @@
+/*
+ * Renderer. The scene is drawn at the game's own resolution into an off-screen texture
+ * (game_tex), which is then scaled onto the 400x240 top screen. Freeze/transition keep a
+ * copy (frozen_tex) and crossfade from it.
+ */
+#include <3ds.h>
+#include <citro2d.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "loadscreen.h"
+#include "log.h"
+#include "rgss/graphics.h"
+
+#define TOP_W 400
+#define TOP_H 240
+#define BLACK C2D_Color32(0, 0, 0, 0xFF)
+
+static C3D_RenderTarget* top;
+static C3D_Tex game_tex, frozen_tex;
+static C3D_RenderTarget* game_target;
+static int tex_w, tex_h;
+static bool targets_ready, frozen;
+
+static unsigned frame_count;
+static int screen_w = 544, screen_h = 416;
+static int brightness = 255;
+static int current_blend = -1;
+
+/* On-screen notice (graphics_notice), drawn with the system font. */
+static C2D_TextBuf notice_buf;
+static C2D_Text notice_text;
+static u64 notice_ms, notice_start;
+static bool notice_active;
+
+static Drawable** list;
+static int list_count, list_cap;
+static unsigned next_serial;
+
+/* Without mruby there are no bitmaps; bitmap.c overrides this when linked. */
+__attribute__((weak)) void bitmap_free_pending(void) {}
+
+static int pow2(int v)
+{
+	int p = 8;
+	while (p < v) p <<= 1;
+	return p;
+}
+
+/* ---------------------------------------------------------------- targets */
+
+static void destroy_targets(void)
+{
+	if (!targets_ready) return;
+	C3D_RenderTargetDelete(game_target);
+	C3D_TexDelete(&game_tex);
+	C3D_TexDelete(&frozen_tex);
+	targets_ready = false;
+}
+
+static bool create_targets(void)
+{
+	tex_w = pow2(screen_w);
+	tex_h = pow2(screen_h);
+	/* Render targets must live in VRAM. The frozen copy is only sampled, so ordinary memory
+	 * does (VRAM is just 6 MB); freeze fills it with a straight copy of the finished frame. */
+	if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGBA8))
+	{
+		log_printf("No VRAM for a %dx%d frame texture\n", tex_w, tex_h);
+		return false;
+	}
+	if (!C3D_TexInit(&frozen_tex, tex_w, tex_h, GPU_RGBA8))
+	{
+		log_printf("No memory for the frozen-frame texture\n");
+		C3D_TexDelete(&game_tex);
+		return false;
+	}
+	C3D_TexSetFilter(&game_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetFilter(&frozen_tex, GPU_LINEAR, GPU_LINEAR);
+	game_target = C3D_RenderTargetCreateFromTex(&game_tex, GPU_TEXFACE_2D, 0, -1);
+	if (!game_target)
+	{
+		log_printf("Couldn't make the frame texture a render target\n");
+		C3D_TexDelete(&game_tex);
+		C3D_TexDelete(&frozen_tex);
+		return false;
+	}
+	targets_ready = true;
+	return true;
+}
+
+bool graphics_init(void)
+{
+	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { log_printf("C3D_Init failed\n"); return false; }
+	if (!C2D_Init(16384)) { log_printf("C2D_Init failed\n"); return false; }
+	C2D_Prepare();
+	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+	if (!top) { log_printf("Couldn't create the top-screen target\n"); return false; }
+	return create_targets();
+}
+
+void graphics_notice(const char* text, float seconds)
+{
+	if (!notice_buf && !(notice_buf = C2D_TextBufNew(256))) return;
+	C2D_TextBufClear(notice_buf);
+	if (!C2D_TextParse(&notice_text, notice_buf, text)) return;
+	C2D_TextOptimize(&notice_text);
+	notice_ms = (u64)(seconds * 1000);
+	notice_start = 0;
+	notice_active = true;
+}
+
+/* A dark box along the bottom of the top screen with the text centred; fades out over the last second. */
+static void draw_notice(void)
+{
+	if (!notice_active) return;
+	u64 now = osGetTime();
+	if (!notice_start) notice_start = now;
+	u64 shown = now - notice_start;
+	if (shown >= notice_ms) { notice_active = false; return; }
+	u64 left = notice_ms - shown;
+	float a = left < 1000 ? left / 1000.0f : 1.0f;
+
+	const float scale = 0.5f, pad = 6;
+	float w, h;
+	C2D_TextGetDimensions(&notice_text, scale, scale, &w, &h);
+	float bw = w + pad * 2, bh = h + pad * 2;
+	float bx = (TOP_W - bw) / 2, by = TOP_H - bh - 8;
+	graphics_set_blend(0);
+	C2D_DrawRectSolid(bx, by, 0.9f, bw, bh, C2D_Color32(0, 0, 0, (u8)(200 * a)));
+	C2D_DrawText(&notice_text, C2D_WithColor | C2D_AlignCenter, TOP_W / 2.0f, by + pad, 1.0f, scale, scale,
+	             C2D_Color32(0xFF, 0xE0, 0x60, (u8)(255 * a)));
+}
+
+void graphics_exit(void)
+{
+	destroy_targets();
+	if (notice_buf) { C2D_TextBufDelete(notice_buf); notice_buf = NULL; }
+	notice_active = false;
+	free(list);
+	list = NULL;
+	list_count = list_cap = 0;
+	C2D_Fini();
+	C3D_Fini();
+}
+
+/* ---------------------------------------------------------------- draw list */
+
+void graphics_add(Drawable* d)
+{
+	if (list_count == list_cap)
+	{
+		list_cap = list_cap ? list_cap * 2 : 256;
+		list = realloc(list, list_cap * sizeof(Drawable*));
+	}
+	d->serial = next_serial++;
+	list[list_count++] = d;
+}
+
+void graphics_remove(Drawable* d)
+{
+	for (int i = 0; i < list_count; i++)
+		if (list[i] == d)
+		{
+			list[i] = list[--list_count];
+			return;
+		}
+}
+
+static int by_z(const void* a, const void* b)
+{
+	const Drawable* x = *(Drawable* const*)a;
+	const Drawable* y = *(Drawable* const*)b;
+	if (x->z != y->z) return x->z < y->z ? -1 : 1;
+	return x->serial < y->serial ? -1 : x->serial > y->serial;
+}
+
+/* ---------------------------------------------------------------- primitives */
+
+void graphics_set_blend(int type)
+{
+	if (type == current_blend) return;
+	C2D_Flush();
+	switch (type)
+	{
+	case 1:   /* add */
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
+		break;
+	case 2:   /* subtract: dst - src */
+		C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
+		break;
+	default:
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+		type = 0;
+		break;
+	}
+	current_blend = type;
+}
+
+void graphics_draw_quad(const Quad* q, const Clip* clip)
+{
+	Tex3DS_SubTexture sub;
+	C2D_DrawParams p;
+	memset(&p, 0, sizeof(p));
+	p.depth = 0.5f;
+
+	if (q->angle == 0)
+	{
+		float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
+		float cx0 = x0 > clip->x0 ? x0 : clip->x0, cy0 = y0 > clip->y0 ? y0 : clip->y0;
+		float cx1 = x1 < clip->x1 ? x1 : clip->x1, cy1 = y1 < clip->y1 ? y1 : clip->y1;
+		if (cx0 >= cx1 || cy0 >= cy1) return;
+		float fl = (cx0 - x0) / q->w, fr = (cx1 - x0) / q->w;
+		float ft = (cy0 - y0) / q->h, fb = (cy1 - y0) / q->h;
+		sub.left = q->u0 + (q->u1 - q->u0) * fl;
+		sub.right = q->u0 + (q->u1 - q->u0) * fr;
+		sub.top = q->v0 + (q->v1 - q->v0) * ft;
+		sub.bottom = q->v0 + (q->v1 - q->v0) * fb;
+		p.pos.x = cx0; p.pos.y = cy0; p.pos.w = cx1 - cx0; p.pos.h = cy1 - cy0;
+	}
+	else
+	{
+		sub.left = q->u0; sub.right = q->u1; sub.top = q->v0; sub.bottom = q->v1;
+		p.pos.x = q->px; p.pos.y = q->py; p.pos.w = q->w; p.pos.h = q->h;
+		p.center.x = q->px - q->x;
+		p.center.y = q->py - q->y;
+		p.angle = q->angle;
+	}
+	sub.width = (u16)fabsf(p.pos.w);
+	sub.height = (u16)fabsf(p.pos.h);
+
+	C2D_ImageTint tint;
+	for (int i = 0; i < 4; i++) { tint.corners[i].color = q->tint_color; tint.corners[i].blend = q->tint_blend; }
+	C2D_Image img = { q->tex, &sub };
+	C2D_DrawImage(img, &p, &tint);
+}
+
+void graphics_fill(const Clip* a, u32 color)
+{
+	if (a->x1 <= a->x0 || a->y1 <= a->y0) return;
+	C2D_DrawRectSolid(a->x0, a->y0, 0.5f, a->x1 - a->x0, a->y1 - a->y0, color);
+}
+
+/* ---------------------------------------------------------------- scene */
+
+static Drawable** scratch;
+static int scratch_cap;
+
+static Drawable** take_scratch(int n)
+{
+	if (n > scratch_cap)
+	{
+		scratch_cap = n * 2;
+		scratch = realloc(scratch, scratch_cap * sizeof(Drawable*));
+	}
+	return scratch;
+}
+
+static void render_viewport(Drawable* vp, const Clip* screen, Drawable** children, int nchildren)
+{
+	Clip area;
+	float ox, oy;
+	bool visible;
+	vp->viewport_area(vp, &area, &ox, &oy, &visible);
+	if (!visible) return;
+	if (area.x0 < screen->x0) area.x0 = screen->x0;
+	if (area.y0 < screen->y0) area.y0 = screen->y0;
+	if (area.x1 > screen->x1) area.x1 = screen->x1;
+	if (area.y1 > screen->y1) area.y1 = screen->y1;
+	if (area.x0 >= area.x1 || area.y0 >= area.y1) return;
+
+	for (int i = 0; i < nchildren; i++) children[i]->draw(children[i], ox, oy, &area);
+	graphics_set_blend(0);
+	if (vp->viewport_effects) vp->viewport_effects(vp, &area);
+	graphics_set_blend(0);
+}
+
+static void render_scene(void)
+{
+	C2D_TargetClear(game_target, BLACK);
+	C2D_SceneBegin(game_target);
+	graphics_set_blend(0);
+	Clip screen = { 0, 0, (float)screen_w, (float)screen_h };
+
+	/* Top level: viewports and viewport-less drawables, by z. Children are grouped after them. */
+	Drawable** all = take_scratch(list_count * 2 + 1);
+	int ntop = 0;
+	for (int i = 0; i < list_count; i++)
+		if (!list[i]->viewport) all[ntop++] = list[i];
+	qsort(all, ntop, sizeof(Drawable*), by_z);
+
+	Drawable** kids = all + ntop;
+	for (int t = 0; t < ntop; t++)
+	{
+		Drawable* d = all[t];
+		if (!d->is_viewport)
+		{
+			d->draw(d, 0, 0, &screen);
+			continue;
+		}
+		int nk = 0;
+		for (int i = 0; i < list_count; i++)
+			if (list[i]->viewport == d) kids[nk++] = list[i];
+		qsort(kids, nk, sizeof(Drawable*), by_z);
+		render_viewport(d, &screen, kids, nk);
+	}
+	graphics_set_blend(0);
+}
+
+static void game_image(C3D_Tex* tex, Tex3DS_SubTexture* sub, C2D_Image* img)
+{
+	sub->width = screen_w;
+	sub->height = screen_h;
+	sub->left = 0;
+	sub->right = (float)screen_w / tex_w;
+	sub->top = 1.0f;
+	sub->bottom = 1.0f - (float)screen_h / tex_h;
+	img->tex = tex;
+	img->subtex = sub;
+}
+
+/* Where the game's screen lands on the top screen: scaled to fit, centred. */
+static void game_rect(C2D_DrawParams* p)
+{
+	float scale = (float)TOP_W / screen_w;
+	if ((float)TOP_H / screen_h < scale) scale = (float)TOP_H / screen_h;
+	memset(p, 0, sizeof(*p));
+	p->pos.w = screen_w * scale;
+	p->pos.h = screen_h * scale;
+	p->pos.x = (TOP_W - p->pos.w) / 2;
+	p->pos.y = (TOP_H - p->pos.h) / 2;
+	p->depth = 0.5f;
+}
+
+/* Shows `base`, with `overlay` on top at overlay_alpha (0..1), then applies brightness. */
+static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
+{
+	C2D_TargetClear(top, BLACK);
+	C2D_SceneBegin(top);
+	graphics_set_blend(0);
+
+	C2D_DrawParams p;
+	game_rect(&p);
+	Tex3DS_SubTexture sub;
+	C2D_Image img;
+	game_image(base, &sub, &img);
+	C2D_DrawImage(img, &p, NULL);
+
+	if (overlay && overlay_alpha > 0)
+	{
+		C2D_ImageTint tint;
+		C2D_AlphaImageTint(&tint, overlay_alpha);
+		game_image(overlay, &sub, &img);
+		C2D_DrawImage(img, &p, &tint);
+	}
+	if (brightness < 255)
+		C2D_DrawRectSolid(p.pos.x, p.pos.y, 0.5f, p.pos.w, p.pos.h, C2D_Color32(0, 0, 0, 255 - brightness));
+	draw_notice();
+}
+
+static void begin_frame(void)
+{
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	bitmap_free_pending();
+	current_blend = -1;
+}
+
+/* Frame timing, logged every 300 frames: time in game code (between updates), building the
+ * scene, and waiting in FrameBegin/FrameEnd (vsync plus GPU). */
+static u64 t_last_end, t_script, t_build, t_wait, t_log;
+static int t_frames;
+
+static void timing_log(void)
+{
+	u64 now = svcGetSystemTick();
+	if (!t_log) t_log = now;
+	if (++t_frames < 300 && now - t_log < 5ull * SYSCLOCK_ARM11) return;
+	t_log = now;
+	double ms = 1000.0 / SYSCLOCK_ARM11 / t_frames;
+	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (C3D cpu %.1f gpu %.1f)\n", t_frames,
+	           t_script * ms, t_build * ms, t_wait * ms, C3D_GetProcessingTime(), C3D_GetDrawingTime());
+	t_frames = 0;
+	t_script = t_build = t_wait = 0;
+}
+
+bool graphics_update(void)
+{
+	if (!aptMainLoop()) return false;
+	u64 t0 = svcGetSystemTick();
+	if (t_last_end) t_script += t0 - t_last_end;
+	loadscreen_frame(t_last_end ? (double)(t0 - t_last_end) * 1000.0 / SYSCLOCK_ARM11 : 1e9);
+	begin_frame();
+	u64 t1 = svcGetSystemTick();
+	if (frozen)
+		present(&frozen_tex, NULL, 0);
+	else
+	{
+		render_scene();
+		present(&game_tex, NULL, 0);
+	}
+	u64 t2 = svcGetSystemTick();
+	C3D_FrameEnd(0);
+	t_last_end = svcGetSystemTick();
+	t_wait += (t1 - t0) + (t_last_end - t2);
+	t_build += t2 - t1;
+	timing_log();
+	frame_count++;
+	return true;
+}
+
+void graphics_freeze(void)
+{
+	if (frozen) return;
+	/* Wait for the GPU to finish the last frame, then copy it: same size, same tiled layout. */
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+	memcpy(frozen_tex.data, game_tex.data, game_tex.size);
+	C3D_TexFlush(&frozen_tex);
+	frozen = true;
+}
+
+bool graphics_transition(int duration)
+{
+	if (!frozen) return true;
+	frozen = false;
+	for (int i = 1; i <= duration; i++)
+	{
+		if (!aptMainLoop()) return false;
+		begin_frame();
+		render_scene();
+		present(&game_tex, &frozen_tex, 1.0f - (float)i / duration);
+		C3D_FrameEnd(0);
+		frame_count++;
+	}
+	return true;
+}
+
+/* ---------------------------------------------------------------- properties */
+
+unsigned graphics_frame_count(void) { return frame_count; }
+void graphics_set_frame_count(unsigned n) { frame_count = n; }
+int graphics_width(void) { return screen_w; }
+int graphics_height(void) { return screen_h; }
+
+void graphics_resize_screen(int width, int height)
+{
+	/* RGSS3 allows up to 640x480; games that patch the DLL go larger, so allow that too. */
+	if (width < 1 || height < 1 || width > 1024 || height > 1024) return;
+	if (width == screen_w && height == screen_h) return;
+	/* Let the GPU finish with the old targets before deleting them. */
+	begin_frame();
+	C3D_FrameEnd(0);
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+	destroy_targets();
+	screen_w = width;
+	screen_h = height;
+	if (!create_targets()) log_printf("Couldn't allocate a %dx%d screen\n", width, height);
+	frozen = false;
+}
+
+int graphics_brightness(void) { return brightness; }
+
+void graphics_set_brightness(int value)
+{
+	brightness = value < 0 ? 0 : value > 255 ? 255 : value;
+}

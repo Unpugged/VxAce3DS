@@ -1,0 +1,868 @@
+/* Bitmap: CPU pixel buffer + GPU texture tiles. */
+#ifdef HAVE_MRUBY
+
+#include <malloc.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "log.h"
+#include "pagealloc.h"
+#include "rgss/bitmap.h"
+#include "rgss/files.h"
+#include "rgss/graphics.h"
+
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STB_IMAGE_IMPLEMENTATION
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "stb_image.h"
+#pragma GCC diagnostic pop
+
+struct RClass* rgss_bitmap_class;
+
+/* ---------------------------------------------------------------- deferred texture deletion
+ * A texture freed during Ruby code may still be read by the GPU for the frame in flight,
+ * so deletion waits until the next frame has started (graphics.c calls bitmap_free_pending). */
+
+static C3D_Tex* pending;
+static int pending_count, pending_cap;
+
+static void defer_tex_delete(C3D_Tex* tex)
+{
+	if (pending_count == pending_cap)
+	{
+		pending_cap = pending_cap ? pending_cap * 2 : 64;
+		pending = realloc(pending, pending_cap * sizeof(C3D_Tex));
+	}
+	pending[pending_count++] = *tex;
+}
+
+void bitmap_free_pending(void)
+{
+	for (int i = 0; i < pending_count; i++) C3D_TexDelete(&pending[i]);
+	pending_count = 0;
+}
+
+/* ---------------------------------------------------------------- lifetime */
+
+static int live_count;
+static size_t live_bytes;
+static int packed_count;
+static size_t packed_bytes;
+
+/* One line on where memory has gone, for out-of-memory errors. */
+const char* bitmap_mem_report(void)
+{
+	static char buf[320];
+	struct mallinfo mi = mallinfo();
+	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB",
+		(unsigned)(mi.uordblks / 1024), (unsigned)(mi.arena / 1024),
+		(unsigned)(pagealloc_mapped() / 1024), (unsigned)(pagealloc_peak() / 1024),
+		(unsigned long)(linearSpaceFree() / 1024), live_count, (unsigned)(live_bytes / 1024),
+		packed_count, (unsigned)(packed_bytes / 1024));
+	return buf;
+}
+
+/* ---------------------------------------------------------------- eviction
+ * mruby's GC doesn't see bitmap memory, and the game's caches keep most bitmaps alive anyway,
+ * so when the heap runs short we drop the CPU pixels of bitmaps that are unchanged since they
+ * were loaded from a file and reload them on demand. Bitmaps whose GPU tiles are all current
+ * go first: they can still be drawn without their pixels. */
+
+static Bitmap* all_bitmaps;
+static int evicted_count;
+
+static void list_add(Bitmap* b)
+{
+	b->prev = NULL;
+	b->next = all_bitmaps;
+	if (all_bitmaps) all_bitmaps->prev = b;
+	all_bitmaps = b;
+}
+
+static void list_remove(Bitmap* b)
+{
+	if (b->prev) b->prev->next = b->next;
+	else if (all_bitmaps == b) all_bitmaps = b->next;
+	if (b->next) b->next->prev = b->prev;
+	b->prev = b->next = NULL;
+}
+
+static void drop_px(Bitmap* b)
+{
+	if (!b->px) return;
+	free(b->px);
+	b->px = NULL;
+	live_count--;
+	live_bytes -= (size_t)b->width * b->height * 4;
+}
+
+static bool gpu_current(const Bitmap* b)
+{
+	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+		if (!b->tiles[i].created || b->tiles[i].dirty) return false;
+	return true;
+}
+
+static unsigned use_tick;
+static int reload_count;
+
+/* The evictable bitmap whose pixels were needed longest ago, or NULL. */
+static Bitmap* oldest_evictable(bool gpu_only)
+{
+	Bitmap* best = NULL;
+	for (Bitmap* b = all_bitmaps; b; b = b->next)
+	{
+		if (!b->px || !b->src) continue;
+		if (gpu_only && !gpu_current(b)) continue;
+		if (!best || b->last_use < best->last_use) best = b;
+	}
+	return best;
+}
+
+/* ---- packing: bitmaps drawn at runtime have no file to reload from, but most of their pixels are
+ * transparent or flat, so their pixels are kept run-length encoded instead. A packed stream is
+ * words: a header with the top bit set is a run (low bits: length) followed by the pixel; without
+ * it, a count of literal pixels that follow. */
+
+#define RUN_BIT 0x80000000u
+#define MIN_RUN 3
+
+/* Words the packed form needs; writes it too if out isn't NULL. */
+static size_t pack_px(const uint32_t* px, size_t n, uint32_t* out)
+{
+	size_t o = 0, i = 0, lit = 0;   /* lit: first pixel of the literals not yet written */
+	while (i < n)
+	{
+		size_t r = i + 1;
+		while (r < n && px[r] == px[i]) r++;
+		if (r - i >= MIN_RUN)
+		{
+			if (i > lit)
+			{
+				if (out) { out[o] = (uint32_t)(i - lit); memcpy(out + o + 1, px + lit, (i - lit) * 4); }
+				o += 1 + (i - lit);
+			}
+			if (out) { out[o] = RUN_BIT | (uint32_t)(r - i); out[o + 1] = px[i]; }
+			o += 2;
+			lit = r;
+		}
+		i = r;
+	}
+	if (n > lit)
+	{
+		if (out) { out[o] = (uint32_t)(n - lit); memcpy(out + o + 1, px + lit, (n - lit) * 4); }
+		o += 1 + (n - lit);
+	}
+	return o;
+}
+
+static void unpack_px(const uint32_t* in, uint32_t* px, size_t n)
+{
+	size_t o = 0;
+	while (o < n)
+	{
+		uint32_t h = *in++;
+		size_t c = h & ~RUN_BIT;
+		if (h & RUN_BIT) { uint32_t v = *in++; for (size_t k = 0; k < c; k++) px[o + k] = v; }
+		else { memcpy(px + o, in, c * 4); in += c; }
+		o += c;
+	}
+}
+
+
+/* Packs b's pixels if that saves enough. Returns the bytes freed. */
+static size_t pack_bitmap(Bitmap* b)
+{
+	size_t n = (size_t)b->width * b->height;
+	size_t words = pack_px((const uint32_t*)b->px, n, NULL);
+	if (words * 4 > n * 4 / 2) return 0;
+	uint32_t* p = malloc(words * 4);
+	if (!p) return 0;
+	pack_px((const uint32_t*)b->px, n, p);
+	b->packed = p;
+	b->packed_size = words * 4;
+	drop_px(b);
+	packed_count++;
+	packed_bytes += words * 4;
+	return n * 4 - words * 4;
+}
+
+static void unpack_done(Bitmap* b)
+{
+	packed_count--;
+	packed_bytes -= b->packed_size;
+	free(b->packed);
+	b->packed = NULL;
+	b->packed_size = 0;
+}
+
+static void* px_alloc(mrb_state* mrb, size_t bytes, bool zero);
+
+/* The packable bitmap used longest ago, or NULL. The two most recently used are left alone: an
+ * operation may be holding their pixels while it allocates (blt's destination while it loads the
+ * source, blur's source while it allocates the result). */
+static Bitmap* oldest_packable(void)
+{
+	Bitmap* best = NULL;
+	for (Bitmap* b = all_bitmaps; b; b = b->next)
+	{
+		if (!b->px || b->src || b->packed || b->no_pack) continue;
+		if (b->last_use + 2 > use_tick) continue;
+		if ((size_t)b->width * b->height < 4096) continue;
+		if (!best || b->last_use < best->last_use) best = b;
+	}
+	return best;
+}
+
+bool bitmap_reclaim(size_t need)
+{
+	size_t freed = 0;
+	int n = 0, packed = 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (Bitmap* b; (b = oldest_evictable(pass == 0)); )
+		{
+			freed += (size_t)b->width * b->height * 4;
+			drop_px(b);
+			n++;
+			if (need && freed >= need + need / 2) goto done;
+		}
+	for (Bitmap* b; (b = oldest_packable()); )
+	{
+		size_t f = pack_bitmap(b);
+		if (!f) { b->no_pack = true; continue; }
+		freed += f;
+		packed++;
+		if (need && freed >= need + need / 2) goto done;
+	}
+done:
+	if (n || packed)
+	{
+		evicted_count += n;
+		log_printf("Evicted %d bitmaps' pixels, packed %d (%u KB): %s\n", n, packed, (unsigned)(freed / 1024), bitmap_mem_report());
+	}
+	return n + packed > 0;
+}
+
+/* Whether a failed stbi_load may have run out of memory. Some of stb's allocation failures (inside
+ * its zlib and PNG decoders) return without setting a reason, so no reason counts as one too. */
+static bool image_maybe_oom(void)
+{
+	const char* r = stbi_failure_reason();
+	return !r || strcmp(r, "outofmem") == 0;
+}
+
+/* Clears stb's failure reason so a later failure isn't blamed on an old one. */
+static void image_clear_reason(void) { stbi__g_failure_reason = NULL; }
+
+/* stbi_load, making room by eviction if the heap is short. */
+static uint8_t* load_image(const char* path, int* w, int* h)
+{
+	int n;
+	image_clear_reason();
+	uint8_t* px = stbi_load(path, w, h, &n, 4);
+	if (!px && image_maybe_oom())
+	{
+		bitmap_reclaim(4u << 20);
+		px = stbi_load(path, w, h, &n, 4);
+		if (!px && image_maybe_oom() && bitmap_reclaim(0))
+			px = stbi_load(path, w, h, &n, 4);
+	}
+	return px;
+}
+
+/* Brings back evicted pixels. False if the file can't be read now. */
+static bool restore_px(Bitmap* b)
+{
+	b->last_use = ++use_tick;
+	if (b->px) return true;
+	if (b->packed)
+	{
+		size_t bytes = (size_t)b->width * b->height * 4;
+		uint8_t* px = px_alloc(NULL, bytes, false);
+		if (!px) return false;
+		unpack_px(b->packed, (uint32_t*)px, (size_t)b->width * b->height);
+		unpack_done(b);
+		b->px = px;
+		live_count++;
+		live_bytes += bytes;
+		return true;
+	}
+	if (!b->src) return false;
+	int w, h;
+	uint8_t* px = load_image(b->src, &w, &h);
+	if (!px) return false;
+	if (++reload_count <= 200) log_printf("Reloaded %s (%dx%d)\n", b->src, w, h);
+	if (w != b->width || h != b->height) { free(px); return false; }
+	b->px = px;
+	live_count++;
+	live_bytes += (size_t)w * h * 4;
+	return true;
+}
+
+uint8_t* bitmap_pixels(mrb_state* mrb, Bitmap* b)
+{
+	if (!restore_px(b))
+		mrb_raisef(mrb, E_RUNTIME_ERROR, "Couldn't reload image %s (%s; %s)", b->src ? b->src : "?", stbi_failure_reason(), bitmap_mem_report());
+	return b->px;
+}
+
+uint8_t* bitmap_pixels_w(mrb_state* mrb, Bitmap* b)
+{
+	uint8_t* px = bitmap_pixels(mrb, b);
+	free(b->src);
+	b->src = NULL;
+	b->no_pack = false;
+	return px;
+}
+
+/* Allocation for pixel buffers: on failure, evict and then collect garbage before giving up. */
+static void* px_alloc(mrb_state* mrb, size_t bytes, bool zero)
+{
+	void* p = zero ? calloc(bytes, 1) : malloc(bytes);
+	if (!p && bitmap_reclaim(bytes)) p = zero ? calloc(bytes, 1) : malloc(bytes);
+	if (!p && mrb) { mrb_full_gc(mrb); p = zero ? calloc(bytes, 1) : malloc(bytes); }
+	if (!p && bitmap_reclaim(0)) p = zero ? calloc(bytes, 1) : malloc(bytes);
+	return p;
+}
+
+/* mruby allocates through this (it replaces the one in libmruby): evict before mruby gives up. */
+void* mrb_basic_alloc_func(void* p, size_t size)
+{
+	if (size == 0) { free(p); return NULL; }
+	void* r = realloc(p, size);
+	if (!r && bitmap_reclaim(size)) r = realloc(p, size);
+	if (!r && bitmap_reclaim(0)) r = realloc(p, size);
+	return r;
+}
+
+static void release(Bitmap* b)
+{
+	drop_px(b);
+	if (b->packed) unpack_done(b);
+	free(b->src);
+	b->src = NULL;
+	list_remove(b);
+	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+		if (b->tiles[i].created) defer_tex_delete(&b->tiles[i].tex);
+	free(b->tiles);
+	b->tiles = NULL;
+	b->tiles_x = b->tiles_y = 0;
+}
+
+static void bitmap_free(mrb_state* mrb, void* p)
+{
+	if (!p) return;
+	release(p);
+	free(p);
+}
+
+const mrb_data_type rgss_bitmap_type = { "Bitmap", bitmap_free };
+
+static void setup_tiles(Bitmap* b)
+{
+	b->tiles_x = (b->width + BITMAP_TILE - 1) / BITMAP_TILE;
+	b->tiles_y = (b->height + BITMAP_TILE - 1) / BITMAP_TILE;
+	b->tiles = calloc(b->tiles_x * b->tiles_y, sizeof(BitmapTile));
+	for (int ty = 0; ty < b->tiles_y; ty++)
+		for (int tx = 0; tx < b->tiles_x; tx++)
+		{
+			BitmapTile* t = &b->tiles[ty * b->tiles_x + tx];
+			t->x = tx * BITMAP_TILE;
+			t->y = ty * BITMAP_TILE;
+			t->w = b->width - t->x < BITMAP_TILE ? b->width - t->x : BITMAP_TILE;
+			t->h = b->height - t->y < BITMAP_TILE ? b->height - t->y : BITMAP_TILE;
+			t->dirty = true;
+		}
+}
+
+/* Takes ownership of px (malloc'd RGBA). */
+static Bitmap* bitmap_create(mrb_state* mrb, int w, int h, uint8_t* px)
+{
+	Bitmap* b = calloc(1, sizeof(Bitmap));
+	if (!b) mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory");
+	b->width = w;
+	b->height = h;
+	b->px = px ? px : px_alloc(mrb, (size_t)w * h * 4, true);
+	if (!b->px) { free(b); mrb_raisef(mrb, E_RUNTIME_ERROR, "out of memory for a %dx%d bitmap (%s)", w, h, bitmap_mem_report()); }
+	live_count++;
+	live_bytes += (size_t)w * h * 4;
+	setup_tiles(b);
+	list_add(b);
+	b->last_use = ++use_tick;
+	return b;
+}
+
+Bitmap* bitmap_get(mrb_state* mrb, mrb_value v)
+{
+	Bitmap* b = DATA_GET_PTR(mrb, v, &rgss_bitmap_type, Bitmap);
+	if (!b || b->disposed) mrb_raise(mrb, rgss_error_class, "disposed bitmap");
+	return b;
+}
+
+Bitmap* bitmap_get_drawable(mrb_state* mrb, mrb_value v)
+{
+	if (mrb_nil_p(v)) return NULL;
+	Bitmap* b = DATA_CHECK_GET_PTR(mrb, v, &rgss_bitmap_type, Bitmap);
+	return b && !b->disposed ? b : NULL;
+}
+
+mrb_value bitmap_new(mrb_state* mrb, int w, int h)
+{
+	Bitmap* b = bitmap_create(mrb, w, h, NULL);
+	return mrb_obj_value(mrb_data_object_alloc(mrb, rgss_bitmap_class, b, &rgss_bitmap_type));
+}
+
+/* ---------------------------------------------------------------- GPU upload */
+
+static int pow2(int v)
+{
+	int p = 8;
+	while (p < v) p <<= 1;
+	return p;
+}
+
+static void upload_tile(Bitmap* b, BitmapTile* t)
+{
+	if (!restore_px(b)) { rgss_warn_once("couldn't reload an evicted image"); return; }
+	if (!t->created)
+	{
+		if (!C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), GPU_RGBA8))
+		{
+			rgss_warn_once("texture allocation failed (out of linear memory)");
+			return;
+		}
+		C3D_TexSetFilter(&t->tex, GPU_NEAREST, GPU_NEAREST);
+		C3D_TexSetWrap(&t->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+		memset(t->tex.data, 0, t->tex.size);
+		t->created = true;
+	}
+
+	/* The GPU reads 8x8 tiles with pixels in Morton (Z) order. */
+	u32* dst = t->tex.data;
+	const u32 tw = t->tex.width;
+	for (int y = 0; y < t->h; y++)
+	{
+		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
+		const u32 base = ((y >> 3) * (tw >> 3)) << 6;
+		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
+		for (int x = 0; x < t->w; x++)
+		{
+			const uint8_t* s = row + x * 4;
+			u32 off = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
+			dst[off] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
+		}
+	}
+	C3D_TexFlush(&t->tex);
+	t->dirty = false;
+}
+
+void bitmap_sync(Bitmap* b)
+{
+	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+		if (b->tiles[i].dirty) upload_tile(b, &b->tiles[i]);
+}
+
+void bitmap_mark_dirty(Bitmap* b, int x, int y, int w, int h)
+{
+	if (w <= 0 || h <= 0) return;
+	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+	{
+		BitmapTile* t = &b->tiles[i];
+		if (x < t->x + t->w && x + w > t->x && y < t->y + t->h && y + h > t->y) t->dirty = true;
+	}
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+/* Clips (x, y, w, h) to the bitmap. Returns false if nothing is left. */
+static bool clip(const Bitmap* b, int* x, int* y, int* w, int* h)
+{
+	if (*x < 0) { *w += *x; *x = 0; }
+	if (*y < 0) { *h += *y; *y = 0; }
+	if (*x + *w > b->width) *w = b->width - *x;
+	if (*y + *h > b->height) *h = b->height - *y;
+	return *w > 0 && *h > 0;
+}
+
+static inline uint8_t to_u8(double v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5); }
+
+/* Reads (x, y, w, h) or (rect) followed by `rest` more arguments into argv_rest. */
+void bitmap_get_rect_args(mrb_state* mrb, int* x, int* y, int* w, int* h, const mrb_value** rest, mrb_int* nrest)
+{
+	const mrb_value* argv;
+	mrb_int argc;
+	mrb_get_args(mrb, "*", &argv, &argc);
+	if (argc >= 1 && mrb_obj_is_kind_of(mrb, argv[0], rgss_rect_class))
+	{
+		RgssRect* r = rgss_rect_get(mrb, argv[0]);
+		*x = r->x; *y = r->y; *w = r->width; *h = r->height;
+		*rest = argv + 1;
+		*nrest = argc - 1;
+	}
+	else if (argc >= 4)
+	{
+		*x = (int)rgss_num(mrb, argv[0]); *y = (int)rgss_num(mrb, argv[1]);
+		*w = (int)rgss_num(mrb, argv[2]); *h = (int)rgss_num(mrb, argv[3]);
+		*rest = argv + 4;
+		*nrest = argc - 4;
+	}
+	else mrb_raise(mrb, E_ARGUMENT_ERROR, "expected a Rect or x, y, width, height");
+}
+
+/* Source-over composite of src (sx, sy, sw, sh) scaled into dst (dx, dy, dw, dh). */
+static void composite(mrb_state* mrb, Bitmap* dst, int dx, int dy, int dw, int dh,
+                      Bitmap* src, int sx, int sy, int sw, int sh, int opacity)
+{
+	if (opacity <= 0 || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+	if (opacity > 255) opacity = 255;
+
+	int x0 = dx < 0 ? 0 : dx, y0 = dy < 0 ? 0 : dy;
+	int x1 = dx + dw > dst->width ? dst->width : dx + dw;
+	int y1 = dy + dh > dst->height ? dst->height : dy + dh;
+	if (x0 >= x1 || y0 >= y1) return;
+	/* Destination first: writing pins it, so loading the source can't evict it. */
+	uint8_t* dpx = bitmap_pixels_w(mrb, dst);
+	const uint8_t* spx = bitmap_pixels(mrb, src);
+
+	for (int y = y0; y < y1; y++)
+	{
+		int srcy = sy + (int)((long long)(y - dy) * sh / dh);
+		if (srcy < 0 || srcy >= src->height) continue;
+		uint8_t* d = dpx + ((size_t)y * dst->width + x0) * 4;
+		for (int x = x0; x < x1; x++, d += 4)
+		{
+			int srcx = sx + (int)((long long)(x - dx) * sw / dw);
+			if (srcx < 0 || srcx >= src->width) continue;
+			const uint8_t* s = spx + ((size_t)srcy * src->width + srcx) * 4;
+			int sa = s[3] * opacity / 255;
+			if (sa == 0) continue;
+			if (sa == 255) { memcpy(d, s, 3); d[3] = 255; continue; }
+			int da = d[3] * (255 - sa) / 255;
+			int oa = sa + da;
+			d[0] = (uint8_t)((s[0] * sa + d[0] * da) / oa);
+			d[1] = (uint8_t)((s[1] * sa + d[1] * da) / oa);
+			d[2] = (uint8_t)((s[2] * sa + d[2] * da) / oa);
+			d[3] = (uint8_t)oa;
+		}
+	}
+	bitmap_mark_dirty(dst, x0, y0, x1 - x0, y1 - y0);
+}
+
+static void fill(mrb_state* mrb, Bitmap* b, int x, int y, int w, int h, const uint8_t rgba[4])
+{
+	if (!clip(b, &x, &y, &w, &h)) return;
+	uint8_t* px = bitmap_pixels_w(mrb, b);
+	for (int yy = y; yy < y + h; yy++)
+	{
+		uint8_t* d = px + ((size_t)yy * b->width + x) * 4;
+		for (int xx = 0; xx < w; xx++, d += 4) memcpy(d, rgba, 4);
+	}
+	bitmap_mark_dirty(b, x, y, w, h);
+}
+
+static void color_bytes(const RgssColor* c, uint8_t out[4])
+{
+	out[0] = to_u8(c->red); out[1] = to_u8(c->green); out[2] = to_u8(c->blue); out[3] = to_u8(c->alpha);
+}
+
+/* ---------------------------------------------------------------- Ruby methods */
+
+static mrb_value bm_init(mrb_state* mrb, mrb_value self)
+{
+	const mrb_value* argv;
+	mrb_int argc;
+	mrb_get_args(mrb, "*", &argv, &argc);
+
+	Bitmap* b;
+	if (argc == 1 && mrb_string_p(argv[0]))
+	{
+		const char* name = mrb_string_cstr(mrb, argv[0]);
+		char path[512];
+		if (!rgss_find_file(name, rgss_image_exts, path, sizeof(path)))
+			mrb_raisef(mrb, E_RUNTIME_ERROR, "Unable to find file %s", name);
+		int w, h;
+		uint8_t* px = load_image(path, &w, &h);
+		if (!px && image_maybe_oom())
+		{
+			log_printf("Out of memory loading %s (%s); collecting garbage\n", name, bitmap_mem_report());
+			mrb_full_gc(mrb);
+			log_printf("After GC: %s\n", bitmap_mem_report());
+			px = load_image(path, &w, &h);
+		}
+		if (!px) mrb_raisef(mrb, E_RUNTIME_ERROR, "Couldn't read image %s (%s; %s)", path, stbi_failure_reason(), bitmap_mem_report());
+		char* src = strdup(path);
+		b = bitmap_create(mrb, w, h, px);
+		b->src = src;
+	}
+	else if (argc == 2)
+	{
+		int w = (int)rgss_num(mrb, argv[0]), h = (int)rgss_num(mrb, argv[1]);
+		if (w <= 0 || h <= 0 || w > 8192 || h > 8192) mrb_raisef(mrb, E_ARGUMENT_ERROR, "invalid bitmap size %dx%d", w, h);
+		b = bitmap_create(mrb, w, h, NULL);
+	}
+	else mrb_raise(mrb, E_ARGUMENT_ERROR, "Bitmap.new(filename) or Bitmap.new(width, height)");
+
+	if (DATA_PTR(self)) bitmap_free(mrb, DATA_PTR(self));
+	mrb_data_init(self, b, &rgss_bitmap_type);
+	return self;
+}
+
+/* dup/clone: mruby allocates the copy without a C struct and calls initialize_copy(original). */
+static mrb_value bm_copy(mrb_state* mrb, mrb_value self)
+{
+	mrb_value src_v;
+	mrb_get_args(mrb, "o", &src_v);
+	if (mrb_obj_equal(mrb, self, src_v)) return self;
+	Bitmap* src = bitmap_get(mrb, src_v);
+	size_t bytes = (size_t)src->width * src->height * 4;
+	uint8_t* px = px_alloc(mrb, bytes, false);
+	if (!px) mrb_raisef(mrb, E_RUNTIME_ERROR, "out of memory for a %dx%d bitmap (%s)", src->width, src->height, bitmap_mem_report());
+	memcpy(px, bitmap_pixels(mrb, src), bytes);
+	Bitmap* b = bitmap_create(mrb, src->width, src->height, px);
+	if (src->src) b->src = strdup(src->src);
+	if (DATA_PTR(self)) bitmap_free(mrb, DATA_PTR(self));
+	mrb_data_init(self, b, &rgss_bitmap_type);
+	return self;
+}
+
+static mrb_value bm_dispose(mrb_state* mrb, mrb_value self)
+{
+	Bitmap* b = DATA_PTR(self);
+	if (b && !b->disposed) { release(b); b->disposed = true; }
+	return mrb_nil_value();
+}
+
+static mrb_value bm_disposed(mrb_state* mrb, mrb_value self)
+{
+	Bitmap* b = DATA_PTR(self);
+	return mrb_bool_value(!b || b->disposed);
+}
+
+static mrb_value bm_width(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(bitmap_get(mrb, self)->width); }
+static mrb_value bm_height(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(bitmap_get(mrb, self)->height); }
+
+static mrb_value bm_rect(mrb_state* mrb, mrb_value self)
+{
+	Bitmap* b = bitmap_get(mrb, self);
+	return rgss_rect_new(mrb, 0, 0, b->width, b->height);
+}
+
+/* blt(x, y, src_bitmap, src_rect, opacity = 255) */
+static mrb_value bm_blt(mrb_state* mrb, mrb_value self)
+{
+	mrb_int x, y, opacity = 255;
+	mrb_value src_v, rect_v;
+	mrb_get_args(mrb, "iioo|i", &x, &y, &src_v, &rect_v, &opacity);
+	Bitmap* d = bitmap_get(mrb, self);
+	Bitmap* s = bitmap_get(mrb, src_v);
+	RgssRect r = *rgss_rect_get(mrb, rect_v);
+	composite(mrb, d, (int)x, (int)y, r.width, r.height, s, r.x, r.y, r.width, r.height, (int)opacity);
+	return self;
+}
+
+/* stretch_blt(dest_rect, src_bitmap, src_rect, opacity = 255) */
+static mrb_value bm_stretch_blt(mrb_state* mrb, mrb_value self)
+{
+	mrb_value drect_v, src_v, srect_v;
+	mrb_int opacity = 255;
+	mrb_get_args(mrb, "ooo|i", &drect_v, &src_v, &srect_v, &opacity);
+	Bitmap* d = bitmap_get(mrb, self);
+	Bitmap* s = bitmap_get(mrb, src_v);
+	RgssRect dr = *rgss_rect_get(mrb, drect_v), sr = *rgss_rect_get(mrb, srect_v);
+	composite(mrb, d, dr.x, dr.y, dr.width, dr.height, s, sr.x, sr.y, sr.width, sr.height, (int)opacity);
+	return self;
+}
+
+/* fill_rect(x, y, w, h, color) / fill_rect(rect, color) */
+static mrb_value bm_fill_rect(mrb_state* mrb, mrb_value self)
+{
+	int x, y, w, h;
+	const mrb_value* rest;
+	mrb_int nrest;
+	bitmap_get_rect_args(mrb, &x, &y, &w, &h, &rest, &nrest);
+	if (nrest < 1) mrb_raise(mrb, E_ARGUMENT_ERROR, "fill_rect needs a color");
+	uint8_t c[4];
+	color_bytes(rgss_color_get(mrb, rest[0]), c);
+	fill(mrb, bitmap_get(mrb, self), x, y, w, h, c);
+	return self;
+}
+
+/* gradient_fill_rect(x, y, w, h, color1, color2, vertical = false) / (rect, color1, color2, vertical) */
+static mrb_value bm_gradient_fill_rect(mrb_state* mrb, mrb_value self)
+{
+	int x, y, w, h;
+	const mrb_value* rest;
+	mrb_int nrest;
+	bitmap_get_rect_args(mrb, &x, &y, &w, &h, &rest, &nrest);
+	if (nrest < 2) mrb_raise(mrb, E_ARGUMENT_ERROR, "gradient_fill_rect needs two colors");
+	RgssColor c1 = *rgss_color_get(mrb, rest[0]), c2 = *rgss_color_get(mrb, rest[1]);
+	bool vertical = nrest >= 3 && mrb_test(rest[2]);
+
+	Bitmap* b = bitmap_get(mrb, self);
+	int ox = x, oy = y, ow = w, oh = h;
+	if (!clip(b, &x, &y, &w, &h)) return self;
+	int span = vertical ? oh : ow;
+	uint8_t* px = bitmap_pixels_w(mrb, b);
+	for (int yy = y; yy < y + h; yy++)
+	{
+		uint8_t* d = px + ((size_t)yy * b->width + x) * 4;
+		for (int xx = x; xx < x + w; xx++, d += 4)
+		{
+			double t = span > 1 ? (double)(vertical ? yy - oy : xx - ox) / (span - 1) : 0;
+			d[0] = to_u8(c1.red + (c2.red - c1.red) * t);
+			d[1] = to_u8(c1.green + (c2.green - c1.green) * t);
+			d[2] = to_u8(c1.blue + (c2.blue - c1.blue) * t);
+			d[3] = to_u8(c1.alpha + (c2.alpha - c1.alpha) * t);
+		}
+	}
+	bitmap_mark_dirty(b, x, y, w, h);
+	return self;
+}
+
+static mrb_value bm_clear(mrb_state* mrb, mrb_value self)
+{
+	Bitmap* b = bitmap_get(mrb, self);
+	memset(bitmap_pixels_w(mrb, b), 0, (size_t)b->width * b->height * 4);
+	bitmap_mark_dirty(b, 0, 0, b->width, b->height);
+	return self;
+}
+
+static mrb_value bm_clear_rect(mrb_state* mrb, mrb_value self)
+{
+	int x, y, w, h;
+	const mrb_value* rest;
+	mrb_int nrest;
+	bitmap_get_rect_args(mrb, &x, &y, &w, &h, &rest, &nrest);
+	static const uint8_t zero[4] = { 0 };
+	fill(mrb, bitmap_get(mrb, self), x, y, w, h, zero);
+	return self;
+}
+
+static mrb_value bm_get_pixel(mrb_state* mrb, mrb_value self)
+{
+	mrb_int x, y;
+	mrb_get_args(mrb, "ii", &x, &y);
+	Bitmap* b = bitmap_get(mrb, self);
+	if (x < 0 || y < 0 || x >= b->width || y >= b->height) return rgss_color_new(mrb, 0, 0, 0, 0);
+	const uint8_t* p = bitmap_pixels(mrb, b) + ((size_t)y * b->width + x) * 4;
+	uint8_t r = p[0], g = p[1], bl = p[2], a = p[3];
+	return rgss_color_new(mrb, r, g, bl, a);
+}
+
+static mrb_value bm_set_pixel(mrb_state* mrb, mrb_value self)
+{
+	mrb_int x, y;
+	mrb_value c;
+	mrb_get_args(mrb, "iio", &x, &y, &c);
+	Bitmap* b = bitmap_get(mrb, self);
+	if (x < 0 || y < 0 || x >= b->width || y >= b->height) return self;
+	uint8_t rgba[4];
+	color_bytes(rgss_color_get(mrb, c), rgba);
+	memcpy(bitmap_pixels_w(mrb, b) + ((size_t)y * b->width + x) * 4, rgba, 4);
+	bitmap_mark_dirty(b, (int)x, (int)y, 1, 1);
+	return self;
+}
+
+/* hue_change(degrees): rotate hue around the gray axis, keeping alpha. */
+static mrb_value bm_hue_change(mrb_state* mrb, mrb_value self)
+{
+	mrb_int hue;
+	mrb_get_args(mrb, "i", &hue);
+	Bitmap* b = bitmap_get(mrb, self);
+	if (hue % 360 == 0) return self;
+
+	double a = hue * M_PI / 180.0, c = cos(a), s = sin(a);
+	const double k = 1.0 / 3.0, sq = sqrt(k);
+	double m[3][3] = {
+		{ c + (1 - c) * k, k * (1 - c) - sq * s, k * (1 - c) + sq * s },
+		{ k * (1 - c) + sq * s, c + k * (1 - c), k * (1 - c) - sq * s },
+		{ k * (1 - c) - sq * s, k * (1 - c) + sq * s, c + k * (1 - c) },
+	};
+	size_t n = (size_t)b->width * b->height;
+	for (uint8_t* p = bitmap_pixels_w(mrb, b); n--; p += 4)
+	{
+		if (p[3] == 0) continue;
+		double r = p[0], g = p[1], bl = p[2];
+		p[0] = to_u8(m[0][0] * r + m[0][1] * g + m[0][2] * bl);
+		p[1] = to_u8(m[1][0] * r + m[1][1] * g + m[1][2] * bl);
+		p[2] = to_u8(m[2][0] * r + m[2][1] * g + m[2][2] * bl);
+	}
+	bitmap_mark_dirty(b, 0, 0, b->width, b->height);
+	return self;
+}
+
+/* blur: one 3x3 box-blur pass (what RGSS3's blur looks like). */
+static void box_blur(mrb_state* mrb, Bitmap* b)
+{
+	int w = b->width, h = b->height;
+	const uint8_t* src = bitmap_pixels_w(mrb, b);
+	uint8_t* out = px_alloc(mrb, (size_t)w * h * 4, false);
+	if (!out) { rgss_warn_once("blur skipped (out of memory)"); return; }
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+		{
+			int sum[4] = { 0 }, n = 0;
+			for (int yy = y - 1; yy <= y + 1; yy++)
+				for (int xx = x - 1; xx <= x + 1; xx++)
+				{
+					if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+					const uint8_t* p = src + ((size_t)yy * w + xx) * 4;
+					for (int i = 0; i < 4; i++) sum[i] += p[i];
+					n++;
+				}
+			uint8_t* d = out + ((size_t)y * w + x) * 4;
+			for (int i = 0; i < 4; i++) d[i] = (uint8_t)(sum[i] / n);
+		}
+	free(b->px);
+	b->px = out;
+	bitmap_mark_dirty(b, 0, 0, w, h);
+}
+
+static mrb_value bm_blur(mrb_state* mrb, mrb_value self)
+{
+	box_blur(mrb, bitmap_get(mrb, self));
+	return self;
+}
+
+static mrb_value bm_radial_blur(mrb_state* mrb, mrb_value self)
+{
+	mrb_int angle, division;
+	mrb_get_args(mrb, "ii", &angle, &division);
+	rgss_warn_once("Bitmap#radial_blur (approximated with blur)");
+	box_blur(mrb, bitmap_get(mrb, self));
+	return self;
+}
+
+void rgss_init_bitmap(mrb_state* mrb)
+{
+	struct RClass* c = rgss_bitmap_class = mrb_define_class(mrb, "Bitmap", mrb->object_class);
+	MRB_SET_INSTANCE_TT(c, MRB_TT_CDATA);
+	mrb_define_method(mrb, c, "initialize", bm_init, MRB_ARGS_ARG(1, 1));
+	mrb_define_method(mrb, c, "initialize_copy", bm_copy, MRB_ARGS_REQ(1));
+	mrb_define_method(mrb, c, "dispose", bm_dispose, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "disposed?", bm_disposed, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "width", bm_width, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "height", bm_height, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "rect", bm_rect, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "blt", bm_blt, MRB_ARGS_ARG(4, 1));
+	mrb_define_method(mrb, c, "stretch_blt", bm_stretch_blt, MRB_ARGS_ARG(3, 1));
+	mrb_define_method(mrb, c, "fill_rect", bm_fill_rect, MRB_ARGS_ANY());
+	mrb_define_method(mrb, c, "gradient_fill_rect", bm_gradient_fill_rect, MRB_ARGS_ANY());
+	mrb_define_method(mrb, c, "clear", bm_clear, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "clear_rect", bm_clear_rect, MRB_ARGS_ANY());
+	mrb_define_method(mrb, c, "get_pixel", bm_get_pixel, MRB_ARGS_REQ(2));
+	mrb_define_method(mrb, c, "set_pixel", bm_set_pixel, MRB_ARGS_REQ(3));
+	mrb_define_method(mrb, c, "hue_change", bm_hue_change, MRB_ARGS_REQ(1));
+	mrb_define_method(mrb, c, "blur", bm_blur, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "radial_blur", bm_radial_blur, MRB_ARGS_REQ(2));
+	/* draw_text / text_size / font come with the font renderer (text.c). */
+}
+
+#endif
