@@ -5,6 +5,7 @@
 #include "loadscreen.h"
 #include "log.h"
 #include "savepath.h"
+#include "worker.h"
 #include "rgss/files.h"
 #include "rgss/graphics.h"
 #include "rgss/input.h"
@@ -139,9 +140,11 @@ int main(int argc, char** argv)
 		mrb_compat_set_clock(ms_clock);
 		if (savepath_make_dirs(BYTECODE_CACHE_PATH)) mrb_compat_set_cache_dir(BYTECODE_CACHE_PATH);
 		else log_printf("Warning: couldn't create %s (scripts will be compiled every launch)\n", BYTECODE_CACHE_PATH);
+		worker_init(is_new);
 		loadscreen_start();
 		ruby_run();
 		loadscreen_stop();
+		worker_exit();
 		audio_shutdown();
 		if (aptMainLoop()) wait_for_button();
 #else

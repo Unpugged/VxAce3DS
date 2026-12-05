@@ -9,6 +9,7 @@
 
 #include "log.h"
 #include "pagealloc.h"
+#include "worker.h"
 #include "rgss/bitmap.h"
 #include "rgss/files.h"
 #include "rgss/graphics.h"
@@ -504,6 +505,53 @@ static size_t tex_bytes(int w, int h, GPU_TEXCOLOR fmt)
 	return (size_t)pow2(w) * pow2(h) * (fmt == GPU_RGBA8 ? 4 : 2);
 }
 
+typedef struct { const Bitmap* b; BitmapTile* t; GPU_TEXCOLOR fmt; } SwizzleJob;
+
+/* Converts rows [y0, y1) of a tile into its texture. The GPU reads 8x8 tiles with pixels in
+ * Morton (Z) order; y0 is a multiple of 8, so each call writes one contiguous span of the
+ * texture, which it flushes itself (cache maintenance doesn't reach across cores). */
+static void swizzle_rows(void* ctx, int y0, int y1)
+{
+	const SwizzleJob* j = ctx;
+	const Bitmap* b = j->b;
+	const BitmapTile* t = j->t;
+	const GPU_TEXCOLOR fmt = j->fmt;
+	const u32 tw = t->tex.width;
+	u32* dst32 = t->tex.data;
+	u16* dst16 = t->tex.data;
+	for (int y = y0; y < y1; y++)
+	{
+		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
+		const u32 base = ((y >> 3) * (tw >> 3)) << 6;
+		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
+		for (int x = 0; x < t->w; x++)
+		{
+			const uint8_t* s = row + x * 4;
+			u32 off = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
+			switch (fmt)
+			{
+			case GPU_RGB565:
+				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 2) << 5) | (s[2] >> 3));
+				break;
+			case GPU_RGBA5551:
+				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 3) << 6) | ((s[2] >> 3) << 1) | (s[3] >> 7));
+				break;
+			default:
+				dst32[off] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
+				break;
+			}
+		}
+	}
+	if (y0 > 0)
+	{
+		const size_t bpp = fmt == GPU_RGBA8 ? 4 : 2;
+		const size_t row_bytes = (size_t)tw * 8 * bpp;   /* one row of 8x8 tiles */
+		size_t start = (size_t)(y0 >> 3) * row_bytes, end = (size_t)((y1 + 7) >> 3) * row_bytes;
+		if (end > t->tex.size) end = t->tex.size;
+		if (end > start) svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)t->tex.data + start, end - start);
+	}
+}
+
 static void upload_tile(Bitmap* b, BitmapTile* t)
 {
 	if (!restore_px(b)) { rgss_warn_once("couldn't reload an evicted image"); return; }
@@ -532,33 +580,8 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		t->created = true;
 	}
 
-	/* The GPU reads 8x8 tiles with pixels in Morton (Z) order. */
-	const u32 tw = t->tex.width;
-	u32* dst32 = t->tex.data;
-	u16* dst16 = t->tex.data;
-	for (int y = 0; y < t->h; y++)
-	{
-		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
-		const u32 base = ((y >> 3) * (tw >> 3)) << 6;
-		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
-		for (int x = 0; x < t->w; x++)
-		{
-			const uint8_t* s = row + x * 4;
-			u32 off = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
-			switch (fmt)
-			{
-			case GPU_RGB565:
-				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 2) << 5) | (s[2] >> 3));
-				break;
-			case GPU_RGBA5551:
-				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 3) << 6) | ((s[2] >> 3) << 1) | (s[3] >> 7));
-				break;
-			default:
-				dst32[off] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
-				break;
-			}
-		}
-	}
+	SwizzleJob job = { b, t, fmt };
+	worker_rows(swizzle_rows, &job, t->h, t->w);
 	C3D_TexFlush(&t->tex);
 	t->dirty = false;
 }
@@ -617,6 +640,52 @@ void bitmap_get_rect_args(mrb_state* mrb, int* x, int* y, int* w, int* h, const 
 	else mrb_raise(mrb, E_ARGUMENT_ERROR, "expected a Rect or x, y, width, height");
 }
 
+typedef struct
+{
+	uint8_t* dpx; const uint8_t* spx;
+	int dst_w, src_w, src_h, x0, x1, y0;
+	int dx, dy, dw, dh, sx, sy, sw, sh, opacity;
+} CompositeJob;
+
+/* Rows [r0, r1) counted from the job's first clipped row. Touches only the two pixel buffers. */
+static void composite_rows(void* ctx, int r0, int r1)
+{
+	const CompositeJob* j = ctx;
+	for (int y = j->y0 + r0; y < j->y0 + r1; y++)
+	{
+		int srcy = j->sy + (int)((long long)(y - j->dy) * j->sh / j->dh);
+		if (srcy < 0 || srcy >= j->src_h) continue;
+		uint8_t* d = j->dpx + ((size_t)y * j->dst_w + j->x0) * 4;
+		for (int x = j->x0; x < j->x1; x++, d += 4)
+		{
+			int srcx = j->sx + (int)((long long)(x - j->dx) * j->sw / j->dw);
+			if (srcx < 0 || srcx >= j->src_w) continue;
+			const uint8_t* s = j->spx + ((size_t)srcy * j->src_w + srcx) * 4;
+			int sa = s[3] * j->opacity / 255;
+			if (sa == 0) continue;
+			if (sa == 255) { memcpy(d, s, 3); d[3] = 255; continue; }
+			int da = d[3] * (255 - sa) / 255;
+			int oa = sa + da;
+			d[0] = (uint8_t)((s[0] * sa + d[0] * da) / oa);
+			d[1] = (uint8_t)((s[1] * sa + d[1] * da) / oa);
+			d[2] = (uint8_t)((s[2] * sa + d[2] * da) / oa);
+			d[3] = (uint8_t)oa;
+		}
+	}
+}
+
+typedef struct { uint8_t* px; int stride, x, y, w; uint8_t rgba[4]; } FillJob;
+
+static void fill_rows(void* ctx, int r0, int r1)
+{
+	const FillJob* j = ctx;
+	for (int yy = j->y + r0; yy < j->y + r1; yy++)
+	{
+		uint8_t* d = j->px + ((size_t)yy * j->stride + j->x) * 4;
+		for (int xx = 0; xx < j->w; xx++, d += 4) memcpy(d, j->rgba, 4);
+	}
+}
+
 /* Source-over composite of src (sx, sy, sw, sh) scaled into dst (dx, dy, dw, dh). */
 static void composite(mrb_state* mrb, Bitmap* dst, int dx, int dy, int dw, int dh,
                       Bitmap* src, int sx, int sy, int sw, int sh, int opacity)
@@ -632,39 +701,19 @@ static void composite(mrb_state* mrb, Bitmap* dst, int dx, int dy, int dw, int d
 	uint8_t* dpx = bitmap_pixels_w(mrb, dst);
 	const uint8_t* spx = bitmap_pixels(mrb, src);
 
-	for (int y = y0; y < y1; y++)
-	{
-		int srcy = sy + (int)((long long)(y - dy) * sh / dh);
-		if (srcy < 0 || srcy >= src->height) continue;
-		uint8_t* d = dpx + ((size_t)y * dst->width + x0) * 4;
-		for (int x = x0; x < x1; x++, d += 4)
-		{
-			int srcx = sx + (int)((long long)(x - dx) * sw / dw);
-			if (srcx < 0 || srcx >= src->width) continue;
-			const uint8_t* s = spx + ((size_t)srcy * src->width + srcx) * 4;
-			int sa = s[3] * opacity / 255;
-			if (sa == 0) continue;
-			if (sa == 255) { memcpy(d, s, 3); d[3] = 255; continue; }
-			int da = d[3] * (255 - sa) / 255;
-			int oa = sa + da;
-			d[0] = (uint8_t)((s[0] * sa + d[0] * da) / oa);
-			d[1] = (uint8_t)((s[1] * sa + d[1] * da) / oa);
-			d[2] = (uint8_t)((s[2] * sa + d[2] * da) / oa);
-			d[3] = (uint8_t)oa;
-		}
-	}
+	CompositeJob job = { dpx, spx, dst->width, src->width, src->height, x0, x1, y0,
+	                     dx, dy, dw, dh, sx, sy, sw, sh, opacity };
+	/* Blitting a bitmap onto itself could read rows the other core has already written. */
+	if (src == dst) composite_rows(&job, 0, y1 - y0);
+	else worker_rows(composite_rows, &job, y1 - y0, x1 - x0);
 	bitmap_mark_dirty(dst, x0, y0, x1 - x0, y1 - y0);
 }
 
 static void fill(mrb_state* mrb, Bitmap* b, int x, int y, int w, int h, const uint8_t rgba[4])
 {
 	if (!clip(b, &x, &y, &w, &h)) return;
-	uint8_t* px = bitmap_pixels_w(mrb, b);
-	for (int yy = y; yy < y + h; yy++)
-	{
-		uint8_t* d = px + ((size_t)yy * b->width + x) * 4;
-		for (int xx = 0; xx < w; xx++, d += 4) memcpy(d, rgba, 4);
-	}
+	FillJob job = { bitmap_pixels_w(mrb, b), b->width, x, y, w, { rgba[0], rgba[1], rgba[2], rgba[3] } };
+	worker_rows(fill_rows, &job, h, w);
 	bitmap_mark_dirty(b, x, y, w, h);
 }
 
