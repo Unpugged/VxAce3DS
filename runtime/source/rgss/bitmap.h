@@ -29,6 +29,7 @@ typedef struct Bitmap
 	size_t packed_size;  /* bytes */
 	struct Bitmap *prev, *next;   /* all bitmaps holding resources */
 	unsigned last_use;   /* when the CPU pixels were last needed (eviction drops the oldest first) */
+	unsigned last_draw;  /* draw frame it was last drawn in (on-screen bitmaps keep their textures) */
 } Bitmap;
 
 extern const mrb_data_type rgss_bitmap_type;

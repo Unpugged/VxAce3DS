@@ -15,8 +15,9 @@
 
 /* libctru gives the linear (GPU) heap 32 MB by default and the rest to malloc. Only GPU textures,
  * vertex buffers and framebuffers live in linear memory, and games use far less of it than of the
- * main heap, which holds every bitmap's pixels and all Ruby objects. */
-u32 __ctru_linear_heap_size = 12 * 1024 * 1024;
+ * main heap, which holds every bitmap's pixels and all Ruby objects. 12 MB proved too little for
+ * big games (textures thrashed every frame), so 20 MB; heap.c halves it if that can't be had. */
+u32 __ctru_linear_heap_size = 20 * 1024 * 1024;
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;

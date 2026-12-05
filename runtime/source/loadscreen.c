@@ -29,12 +29,12 @@
 #define BAR_H    12
 #define RULE_Y   76
 
-#define RGB565(r, g, b) (u16)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
-#define COL_BG     RGB565(0, 0, 0)
-#define COL_TEXT   RGB565(200, 200, 200)
-#define COL_BORDER RGB565(120, 120, 120)
-#define COL_FILL   RGB565(80, 200, 120)
-#define COL_RULE   RGB565(70, 70, 70)
+#define COL565(r, g, b) (u16)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
+#define COL_BG     COL565(0, 0, 0)
+#define COL_TEXT   COL565(200, 200, 200)
+#define COL_BORDER COL565(120, 120, 120)
+#define COL_FILL   COL565(80, 200, 120)
+#define COL_RULE   COL565(70, 70, 70)
 
 static PrintConsole banner;
 static Thread thread;
@@ -83,7 +83,7 @@ static void draw(u64 done_ms)
 {
 	u16* fb = banner.frameBuffer;
 	u64 now = osGetTime() - t_start;
-	char line[64], a[24], b[24];
+	char line[96], a[24], b[24];
 
 	fill(fb, 0, TEXT_Y, 320, 8, COL_BG);
 	if (done_ms)

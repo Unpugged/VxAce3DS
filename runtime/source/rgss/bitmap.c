@@ -33,6 +33,10 @@ struct RClass* rgss_bitmap_class;
 static C3D_Tex* pending;
 static int pending_count, pending_cap;
 
+/* Counts frames: bitmap_free_pending runs once per frame, right after the GPU has finished the
+ * previous one, so a texture not drawn in the current frame can be deleted at once. */
+static unsigned draw_frame = 1;
+
 static void defer_tex_delete(C3D_Tex* tex)
 {
 	if (pending_count == pending_cap)
@@ -47,6 +51,7 @@ void bitmap_free_pending(void)
 {
 	for (int i = 0; i < pending_count; i++) C3D_TexDelete(&pending[i]);
 	pending_count = 0;
+	draw_frame++;
 }
 
 /* ---------------------------------------------------------------- lifetime */
@@ -113,14 +118,18 @@ static bool gpu_current(const Bitmap* b)
 static unsigned use_tick;
 static int reload_count;
 
-/* The evictable bitmap whose pixels were needed longest ago, or NULL. */
-static Bitmap* oldest_evictable(bool gpu_only)
+/* The evictable bitmap whose pixels were needed longest ago, or NULL. Level 0 takes only bitmaps
+ * whose textures are all current, level 1 also others not on screen, level 2 any. */
+static Bitmap* oldest_evictable(int level)
 {
 	Bitmap* best = NULL;
 	for (Bitmap* b = all_bitmaps; b; b = b->next)
 	{
 		if (!b->px || !b->src) continue;
-		if (gpu_only && !gpu_current(b)) continue;
+		bool current = gpu_current(b);
+		if (level == 0 && !current) continue;
+		/* On screen and still needing its pixels for an upload: dropping them would mean a reload every frame. */
+		if (level == 1 && !current && b->last_draw + 2 > draw_frame) continue;
 		if (!best || b->last_use < best->last_use) best = b;
 	}
 	return best;
@@ -215,6 +224,7 @@ static Bitmap* oldest_packable(void)
 	{
 		if (!b->px || b->src || b->packed || b->no_pack) continue;
 		if (b->last_use + 2 > use_tick) continue;
+		if (b->last_draw + 2 > draw_frame && !gpu_current(b)) continue;
 		if ((size_t)b->width * b->height < 4096) continue;
 		if (!best || b->last_use < best->last_use) best = b;
 	}
@@ -226,7 +236,7 @@ bool bitmap_reclaim(size_t need)
 	size_t freed = 0;
 	int n = 0, packed = 0;
 	for (int pass = 0; pass < 2; pass++)
-		for (Bitmap* b; (b = oldest_evictable(pass == 0)); )
+		for (Bitmap* b; (b = oldest_evictable(pass)); )
 		{
 			freed += (size_t)b->width * b->height * 4;
 			drop_px(b);
@@ -239,6 +249,14 @@ bool bitmap_reclaim(size_t need)
 		if (!f) { b->no_pack = true; continue; }
 		freed += f;
 		packed++;
+		if (need && freed >= need + need / 2) goto done;
+	}
+	/* Last resort: on-screen bitmaps too (they'll be reloaded when next drawn). */
+	for (Bitmap* b; (b = oldest_evictable(2)); )
+	{
+		freed += (size_t)b->width * b->height * 4;
+		drop_px(b);
+		n++;
 		if (need && freed >= need + need / 2) goto done;
 	}
 done:
@@ -428,12 +446,82 @@ static int pow2(int v)
 	return p;
 }
 
+/* Out of linear memory: delete the textures of bitmaps not drawn this frame, least recently
+ * drawn first, until about `need` bytes are free. The GPU has finished every earlier frame
+ * (frames begin with SYNCDRAW), so they can go at once. They're re-uploaded if drawn again. */
+static void gpu_evict(size_t need)
+{
+	int n = 0;
+	while (linearSpaceFree() < need + 64 * 1024)
+	{
+		Bitmap* best = NULL;
+		for (Bitmap* b = all_bitmaps; b; b = b->next)
+		{
+			if (b->last_draw == draw_frame || !b->tiles) continue;
+			bool any = false;
+			for (int i = 0; i < b->tiles_x * b->tiles_y && !any; i++) any = b->tiles[i].created;
+			if (any && (!best || b->last_draw < best->last_draw)) best = b;
+		}
+		if (!best) break;
+		for (int i = 0; i < best->tiles_x * best->tiles_y; i++)
+		{
+			BitmapTile* t = &best->tiles[i];
+			if (!t->created) continue;
+			C3D_TexDelete(&t->tex);
+			t->created = false;
+			t->dirty = true;
+		}
+		n++;
+	}
+	if (n) log_printf("Freed the textures of %d off-screen bitmaps (linear free %lu KB)\n",
+		n, (unsigned long)(linearSpaceFree() / 1024));
+}
+
+/* The smallest texture format that shows the tile's pixels unchanged: RGB565 when it's fully
+ * opaque (and has no padding, which must stay transparent), RGBA5551 when every pixel is fully
+ * opaque or fully transparent, RGBA8 otherwise. Colours lose their low bits in the 16-bit
+ * formats, which the 3DS screens' own depth hides. */
+static GPU_TEXCOLOR tile_format(const Bitmap* b, const BitmapTile* t)
+{
+	bool opaque = true;
+	for (int y = 0; y < t->h; y++)
+	{
+		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4 + 3;
+		for (int x = 0; x < t->w; x++)
+		{
+			uint8_t a = row[x * 4];
+			if (a == 255) continue;
+			if (a != 0) return GPU_RGBA8;
+			opaque = false;
+		}
+	}
+	if (opaque && t->w == pow2(t->w) && t->h == pow2(t->h)) return GPU_RGB565;
+	return GPU_RGBA5551;
+}
+
+static size_t tex_bytes(int w, int h, GPU_TEXCOLOR fmt)
+{
+	return (size_t)pow2(w) * pow2(h) * (fmt == GPU_RGBA8 ? 4 : 2);
+}
+
 static void upload_tile(Bitmap* b, BitmapTile* t)
 {
 	if (!restore_px(b)) { rgss_warn_once("couldn't reload an evicted image"); return; }
+	GPU_TEXCOLOR fmt = tile_format(b, t);
+	if (t->created && t->tex.fmt != fmt)
+	{
+		defer_tex_delete(&t->tex);
+		t->created = false;
+	}
 	if (!t->created)
 	{
-		if (!C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), GPU_RGBA8))
+		bool ok = C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), fmt);
+		if (!ok)
+		{
+			gpu_evict(tex_bytes(t->w, t->h, fmt));
+			ok = C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), fmt);
+		}
+		if (!ok)
 		{
 			rgss_warn_once("texture allocation failed (out of linear memory)");
 			return;
@@ -445,8 +533,9 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 	}
 
 	/* The GPU reads 8x8 tiles with pixels in Morton (Z) order. */
-	u32* dst = t->tex.data;
 	const u32 tw = t->tex.width;
+	u32* dst32 = t->tex.data;
+	u16* dst16 = t->tex.data;
 	for (int y = 0; y < t->h; y++)
 	{
 		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
@@ -456,7 +545,18 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		{
 			const uint8_t* s = row + x * 4;
 			u32 off = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
-			dst[off] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
+			switch (fmt)
+			{
+			case GPU_RGB565:
+				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 2) << 5) | (s[2] >> 3));
+				break;
+			case GPU_RGBA5551:
+				dst16[off] = (u16)(((s[0] >> 3) << 11) | ((s[1] >> 3) << 6) | ((s[2] >> 3) << 1) | (s[3] >> 7));
+				break;
+			default:
+				dst32[off] = ((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3];
+				break;
+			}
 		}
 	}
 	C3D_TexFlush(&t->tex);
@@ -465,6 +565,7 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 
 void bitmap_sync(Bitmap* b)
 {
+	b->last_draw = draw_frame;
 	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
 		if (b->tiles[i].dirty) upload_tile(b, &b->tiles[i]);
 }
