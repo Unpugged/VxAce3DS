@@ -11,6 +11,7 @@
 
 #include "loadscreen.h"
 #include "log.h"
+#include "rgss/bitmap.h"
 #include "rgss/graphics.h"
 
 #define TOP_W 400
@@ -147,12 +148,38 @@ void graphics_exit(void)
 
 /* ---------------------------------------------------------------- draw list */
 
+/* realloc that evicts cached bitmaps and retries when the heap is full. The old block is kept on failure. */
+static void* grow_block(void* p, size_t size)
+{
+	void* r = realloc(p, size);
+	if (!r && bitmap_reclaim(size)) r = realloc(p, size);
+	if (!r && bitmap_reclaim(0)) r = realloc(p, size);
+	return r;
+}
+
+static Drawable** scratch;
+static int scratch_cap;
+
 void graphics_add(Drawable* d)
 {
 	if (list_count == list_cap)
 	{
-		list_cap = list_cap ? list_cap * 2 : 256;
-		list = realloc(list, list_cap * sizeof(Drawable*));
+		int cap = list_cap ? list_cap * 2 : 256;
+		Drawable** grown = grow_block(list, cap * sizeof(Drawable*));
+		if (!grown)
+		{
+			log_printf("Out of memory: a drawable won't be shown\n");
+			return;
+		}
+		list = grown;
+		list_cap = cap;
+	}
+	/* Reserve the frame's sort space now, so drawing never has to allocate. */
+	int need = list_cap * 2 + 1;
+	if (need > scratch_cap)
+	{
+		Drawable** grown = grow_block(scratch, need * sizeof(Drawable*));
+		if (grown) { scratch = grown; scratch_cap = need; }
 	}
 	d->serial = next_serial++;
 	list[list_count++] = d;
@@ -244,15 +271,15 @@ void graphics_fill(const Clip* a, u32 color)
 
 /* ---------------------------------------------------------------- scene */
 
-static Drawable** scratch;
-static int scratch_cap;
-
 static Drawable** take_scratch(int n)
 {
 	if (n > scratch_cap)
 	{
+		/* graphics_add reserves this up front; no eviction mid-frame. */
+		Drawable** grown = realloc(scratch, n * 2 * sizeof(Drawable*));
+		if (!grown) return NULL;
+		scratch = grown;
 		scratch_cap = n * 2;
-		scratch = realloc(scratch, scratch_cap * sizeof(Drawable*));
 	}
 	return scratch;
 }
@@ -285,6 +312,7 @@ static void render_scene(void)
 
 	/* Top level: viewports and viewport-less drawables, by z. Children are grouped after them. */
 	Drawable** all = take_scratch(list_count * 2 + 1);
+	if (!all) return; /* out of memory: leave the frame black rather than crash */
 	int ntop = 0;
 	for (int i = 0; i < list_count; i++)
 		if (!list[i]->viewport) all[ntop++] = list[i];

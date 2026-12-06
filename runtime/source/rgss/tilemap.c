@@ -245,7 +245,7 @@ static mrb_value tm_init(mrb_state* mrb, mrb_value self)
 	Drawable* vp = rgss_viewport_drawable(mrb, viewport);
 	rgss_keep(mrb, self, "@__viewport", viewport);
 	rgss_keep(mrb, self, "@__bitmaps", mrb_ary_new_capa(mrb, 9));
-	Tilemap* t = calloc(1, sizeof(Tilemap));
+	Tilemap* t = mrb_calloc(mrb, 1, sizeof(Tilemap));
 	t->visible = true;
 	t->ground.viewport = t->upper.viewport = vp;
 	t->ground.z = 0;

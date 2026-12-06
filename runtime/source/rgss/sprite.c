@@ -121,7 +121,7 @@ static mrb_value vp_init(mrb_state* mrb, mrb_value self)
 	rgss_keep(mrb, self, "@__color", color);
 	rgss_keep(mrb, self, "@__tone", tone);
 
-	Viewport* v = calloc(1, sizeof(Viewport));
+	Viewport* v = mrb_calloc(mrb, 1, sizeof(Viewport));
 	v->rect = rgss_rect_get(mrb, rect);
 	v->color = rgss_color_get(mrb, color);
 	v->tone = rgss_tone_get(mrb, tone);
@@ -308,7 +308,7 @@ static mrb_value sp_init(mrb_state* mrb, mrb_value self)
 	rgss_keep(mrb, self, "@__bitmap", mrb_nil_value());
 	rgss_keep(mrb, self, "@__viewport", viewport);
 
-	Sprite* s = calloc(1, sizeof(Sprite));
+	Sprite* s = mrb_calloc(mrb, 1, sizeof(Sprite));
 	s->d.viewport = rgss_viewport_drawable(mrb, viewport);
 	s->d.draw = sprite_draw;
 	s->src_rect = rgss_rect_get(mrb, src_rect);

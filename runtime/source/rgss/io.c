@@ -168,9 +168,9 @@ static mrb_value file_init(mrb_state* mrb, mrb_value self)
 	else if (plus && strncmp(real, "romfs:", 6) == 0)
 		mrb_raisef(mrb, eacces_class, "Permission denied - %s", path);
 
+	RFile* f = mrb_calloc(mrb, 1, sizeof(RFile)); /* before fopen, so a raise leaks no FILE */
 	FILE* fp = fopen(real, m);
-	if (!fp) raise_errno(mrb, path);
-	RFile* f = calloc(1, sizeof(RFile));
+	if (!fp) { free(f); raise_errno(mrb, path); }
 	f->fp = fp;
 	f->readable = !write || plus;
 	f->writable = write || plus;

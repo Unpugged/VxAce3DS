@@ -68,7 +68,8 @@ static int stat_kind(const char* path)
 	return RGSS_PATH_NONE;
 }
 
-static void add_entry(Listing* l, const char* name, int kind, bool fold)
+/* Takes ownership of `name` (a malloc'd string). */
+static void add_entry(Listing* l, char* name, int kind, bool fold)
 {
 	size_t n = strlen(name);
 	uint32_t h = hash_n(name, n, fold);
@@ -79,7 +80,7 @@ static void add_entry(Listing* l, const char* name, int kind, bool fold)
 		{
 			l->slots[i].hash = h;
 			l->slots[i].kind = (uint8_t)kind;
-			l->slots[i].name = strdup(name);
+			l->slots[i].name = name;
 			return;
 		}
 	}
@@ -93,12 +94,17 @@ static void free_listing(Listing* l)
 	free(l);
 }
 
+/* Reads a folder into a new listing. Returns NULL if memory runs out: a partial listing would
+ * report files as missing, so the caller falls back to stat() instead. */
 static Listing* read_listing(const char* dir, size_t dlen, uint32_t h, bool fold)
 {
 	Listing* l = calloc(1, sizeof(Listing));
+	if (!l) return NULL;
 	l->hash = h;
 	l->path = strndup(dir, dlen);
+	if (!l->path) { free(l); return NULL; }
 
+	bool ok = true;
 	char full[1024];
 	DIR* d = opendir(l->path);
 	if (d)
@@ -107,15 +113,19 @@ static Listing* read_listing(const char* dir, size_t dlen, uint32_t h, bool fold
 		size_t count = 0, capn = 64;
 		char** names = malloc(capn * sizeof(char*));
 		uint8_t* kinds = malloc(capn);
+		ok = names && kinds;
 		struct dirent* e;
-		while ((e = readdir(d)))
+		while (ok && (e = readdir(d)))
 		{
 			if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
 			if (count == capn)
 			{
+				char** nn = realloc(names, capn * 2 * sizeof(char*));
+				if (nn) names = nn;
+				uint8_t* nk = nn ? realloc(kinds, capn * 2) : NULL;
+				if (nk) kinds = nk;
+				if (!nn || !nk) { ok = false; break; }
 				capn *= 2;
-				names = realloc(names, capn * sizeof(char*));
-				kinds = realloc(kinds, capn);
 			}
 			int kind;
 			if (e->d_type == DT_DIR) kind = RGSS_PATH_DIR;
@@ -125,25 +135,33 @@ static Listing* read_listing(const char* dir, size_t dlen, uint32_t h, bool fold
 				snprintf(full, sizeof(full), "%s/%s", l->path, e->d_name);
 				kind = stat_kind(full);
 			}
+			if (!kind) continue;
 			names[count] = strdup(e->d_name);
+			if (!names[count]) { ok = false; break; }
 			kinds[count] = (uint8_t)kind;
 			count++;
 		}
 		closedir(d);
-		if (count)
+		if (ok && count)
 		{
 			uint32_t cap = 8;
 			while (cap < count * 2) cap *= 2;
-			l->cap = cap;
 			l->slots = calloc(cap, sizeof(Entry));
-			for (size_t i = 0; i < count; i++)
-			{
-				if (kinds[i]) add_entry(l, names[i], kinds[i], fold);
-				free(names[i]);
-			}
+			if (l->slots) l->cap = cap;
+			else ok = false;
+		}
+		for (size_t i = 0; i < count; i++)
+		{
+			if (ok) add_entry(l, names[i], kinds[i], fold);
+			else free(names[i]);
 		}
 		free(names);
 		free(kinds);
+	}
+	if (!ok)
+	{
+		free_listing(l);
+		return NULL;
 	}
 	l->next = buckets[h % BUCKETS];
 	buckets[h % BUCKETS] = l;
@@ -187,6 +205,7 @@ int rgss_path_kind(const char* path)
 	uint32_t dh = hash_n(path, dlen, fold);
 	Listing* l = find_listing(path, dlen, dh, fold);
 	if (!l) l = read_listing(path, dlen, dh, fold);
+	if (!l) return stat_kind(path);
 	if (!l->cap) return RGSS_PATH_NONE;
 
 	const char* name = slash + 1;
