@@ -38,9 +38,9 @@ RgssTable* rgss_table_get(mrb_state* mrb, mrb_value v)
 static int16_t* table_alloc(mrb_state* mrb, int x, int y, int z)
 {
 	size_t n = (size_t)x * y * z;
-	int16_t* d = calloc(n ? n : 1, sizeof(int16_t));
-	if (!d) mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory for Table");
-	return d;
+	/* mrb_calloc evicts cached bitmaps and runs the GC before giving up, and raises rather than
+	 * returning NULL; the result is still free()-able (see mrb_basic_alloc_func in bitmap.c). */
+	return mrb_calloc(mrb, n ? n : 1, sizeof(int16_t));
 }
 
 /* Reads (xsize[, ysize[, zsize]]) into t's sizes; returns the dimension count. */
@@ -58,10 +58,10 @@ static mrb_value tb_init(mrb_state* mrb, mrb_value self)
 {
 	int x, y, z;
 	int dim = table_sizes(mrb, &x, &y, &z);
-	int16_t* data = table_alloc(mrb, x, y, z);
+	Table* t = mrb_calloc(mrb, 1, sizeof(Table));
+	int16_t* data = table_alloc(mrb, x, y, z);   /* may raise: t leaks (a few bytes) but self stays valid */
 	Table* old = DATA_PTR(self);
 	if (old) table_free(mrb, old);
-	Table* t = calloc(1, sizeof(Table));
 	*t = (Table){ dim, x, y, z, data };
 	mrb_data_init(self, t, &table_type);
 	return self;
@@ -143,29 +143,34 @@ static mrb_value tb_load(mrb_state* mrb, mrb_value cls)
 	const uint8_t* p = (const uint8_t*)RSTRING_PTR(s);
 	size_t len = RSTRING_LEN(s);
 	if (len < 20) mrb_raise(mrb, E_ARGUMENT_ERROR, "bad Table data");
-	Table* t = calloc(1, sizeof(Table));
+	Table hdr = { 0 };
+	Table* t = &hdr;
 	t->dim = (int)get32(p);
 	t->xsize = (int)get32(p + 4);
 	t->ysize = (int)get32(p + 8);
 	t->zsize = (int)get32(p + 12);
 	size_t n = get32(p + 16);
 	if (t->xsize < 0 || t->ysize < 0 || t->zsize < 0 || n != (size_t)t->xsize * t->ysize * t->zsize || len < 20 + n * 2)
-	{
-		free(t);
 		mrb_raise(mrb, E_ARGUMENT_ERROR, "bad Table data");
-	}
-	t->data = malloc(n ? n * 2 : 2);
+	/* Wrap first, so if an allocation below raises (out of memory) the GC still frees what exists.
+	 * These may run the GC, which doesn't move the string, so p stays valid. */
+	struct RData* obj = mrb_data_object_alloc(mrb, mrb_class_ptr(cls), NULL, &table_type);
+	t = mrb_calloc(mrb, 1, sizeof(Table));
+	*t = hdr;
+	t->data = NULL;
+	obj->data = t;
+	t->data = mrb_malloc(mrb, n ? n * 2 : 2);
 	for (size_t i = 0; i < n; i++) t->data[i] = (int16_t)(p[20 + i * 2] | p[21 + i * 2] << 8);
-	return mrb_obj_value(mrb_data_object_alloc(mrb, mrb_class_ptr(cls), t, &table_type));
+	return mrb_obj_value(obj);
 }
 
 static mrb_value tb_copy(mrb_state* mrb, mrb_value self)
 {
 	Table* src = table_get(mrb, mrb_get_arg1(mrb));
-	Table* t = calloc(1, sizeof(Table));
+	Table* t = mrb_calloc(mrb, 1, sizeof(Table));
 	*t = *src;
 	size_t n = (size_t)t->xsize * t->ysize * t->zsize;
-	t->data = table_alloc(mrb, t->xsize, t->ysize, t->zsize);
+	t->data = table_alloc(mrb, t->xsize, t->ysize, t->zsize);   /* may raise: t leaks, but nothing dangles */
 	memcpy(t->data, src->data, n * 2);
 	mrb_data_init(self, t, &table_type);
 	return self;

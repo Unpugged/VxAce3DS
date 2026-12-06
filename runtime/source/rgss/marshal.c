@@ -45,17 +45,18 @@ static const mrb_data_type scratch_type = { "MarshalScratch", scratch_free };
 
 static Scratch* scratch_new(mrb_state* mrb, mrb_value* holder)
 {
-	Scratch* s = calloc(1, sizeof(Scratch));
+	Scratch* s = mrb_calloc(mrb, 1, sizeof(Scratch));   /* evicts bitmaps / raises instead of NULL */
 	*holder = mrb_obj_value(mrb_data_object_alloc(mrb, mrb->object_class, s, &scratch_type));
 	return s;
 }
 
-static void* scratch_grow(Scratch* s, size_t item_size)
+static void* scratch_grow(mrb_state* mrb, Scratch* s, size_t item_size)
 {
 	if (s->count == s->cap)
 	{
-		s->cap = s->cap ? s->cap * 2 : 64;
-		s->items = realloc(s->items, s->cap * item_size);
+		size_t cap = s->cap ? s->cap * 2 : 64;
+		s->items = mrb_realloc(mrb, s->items, cap * item_size);   /* raises (keeping the old block) on failure */
+		s->cap = cap;
 	}
 	return (char*)s->items + s->count++ * item_size;
 }
@@ -163,7 +164,7 @@ static mrb_sym r_symreal(Loader* L)
 	size_t len;
 	const uint8_t* b = r_bytes(L, &len);
 	mrb_sym s = mrb_intern(L->mrb, (const char*)b, len);
-	*(mrb_sym*)scratch_grow(L->syms, sizeof(mrb_sym)) = s;
+	*(mrb_sym*)scratch_grow(L->mrb, L->syms, sizeof(mrb_sym)) = s;
 	return s;
 }
 
@@ -219,7 +220,7 @@ static ClassEntry* r_class_entry(Loader* L)
 	mrb_int len;
 	const char* s = mrb_sym_name_len(L->mrb, name, &len);
 	mrb_value cls = path_to_class(L->mrb, s, (size_t)len);
-	ClassEntry* n = scratch_grow(L->classes, sizeof(ClassEntry));
+	ClassEntry* n = scratch_grow(L->mrb, L->classes, sizeof(ClassEntry));
 	n->name = name;
 	n->cls = mrb_class_ptr(cls);
 	n->plain_alloc = plain_alloc(L->mrb, n->cls);
@@ -565,14 +566,15 @@ static int32_t idmap_find(IdMap* m, uintptr_t key)
 	}
 }
 
-static void idmap_add(IdMap* m, uintptr_t key)
+static void idmap_add(mrb_state* mrb, IdMap* m, uintptr_t key)
 {
 	if ((m->count + 1) * 2 > m->cap)
 	{
 		size_t old_cap = m->cap;
 		MapEntry* old = m->slots;
-		m->cap = old_cap ? old_cap * 2 : 256;
-		m->slots = malloc(m->cap * sizeof(MapEntry));
+		size_t cap = old_cap ? old_cap * 2 : 256;
+		m->slots = mrb_malloc(mrb, cap * sizeof(MapEntry));   /* raises (map untouched) on failure */
+		m->cap = cap;
 		for (size_t i = 0; i < m->cap; i++) m->slots[i].index = -1;
 		for (size_t i = 0; i < old_cap; i++)
 			if (old[i].index >= 0)
@@ -592,7 +594,7 @@ static void idmap_add(IdMap* m, uintptr_t key)
 
 static IdMap* idmap_new(mrb_state* mrb, mrb_value* holder)
 {
-	IdMap* m = calloc(1, sizeof(IdMap));
+	IdMap* m = mrb_calloc(mrb, 1, sizeof(IdMap));
 	*holder = mrb_obj_value(mrb_data_object_alloc(mrb, mrb->object_class, m, &idmap_type));
 	return m;
 }
@@ -657,7 +659,7 @@ static void w_symbol(Dumper* D, mrb_sym sym)
 	if (!ascii) w_byte(D, 'I');
 	w_byte(D, ':');
 	w_bytes(D, name, (size_t)len);
-	idmap_add(D->syms, sym);
+	idmap_add(D->mrb, D->syms, sym);
 	if (!ascii)
 	{
 		w_long(D, 1);
@@ -812,7 +814,7 @@ static void w_object(Dumper* D, mrb_value v)
 		w_long(D, link);
 		return;
 	}
-	idmap_add(D->objects, identity(v));
+	idmap_add(D->mrb, D->objects, identity(v));
 	D->depth++;
 	int arena = mrb_gc_arena_save(mrb);
 
