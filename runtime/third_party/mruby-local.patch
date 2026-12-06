@@ -1,0 +1,994 @@
+diff --git a/lib/mruby/build/command.rb b/lib/mruby/build/command.rb
+index 437fe1a..5cf1388 100644
+--- a/lib/mruby/build/command.rb
++++ b/lib/mruby/build/command.rb
+@@ -873,7 +873,8 @@ module MRuby
+       # where unrelated _pp build-progress lines from sibling workers can
+       # leak into the captured stdout and corrupt the generated C file.
+       tmpout = "#{out.path}.#{funcname}.mrbcout"
+-      opt = opt.sub(/\s-o-(?=\s|\z)/, %Q[ -o "#{filename tmpout}"])
++      # VxAce3DS patch: block form, so a Windows path like C:\Users\19196 isn't read as backreference \1.
++      opt = opt.sub(/\s-o-(?=\s|\z)/) { %Q[ -o "#{filename tmpout}"] }
+       # The names given here are the ones `mrbc` records for a backtrace, so
+       # they are the names the sources have from the tree wherever the build
+       # compiles by those, and `mrbc` is run from the tree to read them. This
+diff --git a/mrbgems/mruby-compiler/src/mruby_compat.c b/mrbgems/mruby-compiler/src/mruby_compat.c
+index 24746a4..b0b6946 100644
+--- a/mrbgems/mruby-compiler/src/mruby_compat.c
++++ b/mrbgems/mruby-compiler/src/mruby_compat.c
+@@ -10,7 +10,13 @@
+ #include <mruby/opcode.h>
+ #include <mruby/proc.h>
+ #include <mruby/string.h>
++#include <mruby/version.h>
+ #include <string.h>
++#include <stdio.h>
++#include <stdlib.h>
++#ifndef _MSC_VER
++#include <dirent.h>
++#endif
+ 
+ #include "../include/mrc_ccontext.h"
+ #include "../include/mrc_compile.h"
+@@ -26,6 +32,232 @@ int mrc_dump_irep(mrc_ccontext *c, const mrc_irep *irep, uint8_t flags, uint8_t
+ 
+ typedef mrb_bool mrb_parser_foreach_top_variable_func(mrb_state *mrb, mrb_sym sym, void *user);
+ 
++/* ---- Compiled bytecode cache ------------------------------------------------
++   Compiling Ruby source with prism is slow on small CPUs. When a cache folder is
++   set, each compile's RITE binary is stored under a hash of everything that
++   decides its output (source, file name, line, options, outer local variables),
++   and the next compile of the same input loads it instead.
++   A cache hit leaves the loaded mrb_irep in p->cells (and p->tree, so callers
++   see a successful parse); p->buf holds the key of a miss to store. */
++#ifndef MRB_NO_STDIO
++static char *compat_cache_dir = NULL;
++static int compat_cache_stores = 0;
++
++/* Keeps the cache from growing forever. Games that eval generated text add a new entry for each
++   distinct string, so the folder is emptied when the cache format changes or it holds more than
++   CACHE_MAX_FILES entries, and one session stores at most CACHE_MAX_STORES new ones.
++
++   cache_build is part of every key. It names the compiler and bytecode format, not the runtime
++   build, so rebuilding the runtime keeps the cache (a full LonaRPG compile takes many minutes on
++   a 3DS). Bump the number whenever the compiler, codegen or this file's key changes. */
++#define CACHE_MAX_FILES 3000
++#define CACHE_MAX_STORES 1500
++static const char cache_build[] = "vxace3ds-irep-cache-2 mruby " MRUBY_VERSION " rite " RITE_BINARY_FORMAT_VER;
++
++/* Counters for the load-time report (mrb_compat_cache_stats). Times need a clock from the
++   runtime (mrb_compat_set_clock); without one they stay 0. */
++static uint64_t (*compat_clock)(void) = NULL;
++static unsigned compat_hits = 0, compat_misses = 0;
++static uint64_t compat_compile_ms = 0, compat_load_ms = 0;
++static uint64_t compat_now(void) { return compat_clock ? compat_clock() : 0; }
++
++MRB_API void
++mrb_compat_set_clock(uint64_t (*ms_clock)(void))
++{
++  compat_clock = ms_clock;
++}
++
++/* Cache hits and misses so far, and the milliseconds spent compiling misses and loading hits. */
++MRB_API void
++mrb_compat_cache_stats(unsigned *hits, unsigned *misses, uint64_t *compile_ms, uint64_t *load_ms)
++{
++  if (hits) *hits = compat_hits;
++  if (misses) *misses = compat_misses;
++  if (compile_ms) *compile_ms = compat_compile_ms;
++  if (load_ms) *load_ms = compat_load_ms;
++}
++
++/* Only the device uses the cache; MSVC (host tools) has no dirent.h. */
++#ifdef _MSC_VER
++static void cache_prune(const char *dir) { (void)dir; }
++#else
++static void
++cache_prune(const char *dir)
++{
++  char path[512], stamp[128] = "";
++  FILE *f;
++  DIR *d;
++  struct dirent *e;
++  int files = 0;
++
++  snprintf(path, sizeof(path), "%s/build.txt", dir);
++  if ((f = fopen(path, "rb"))) {
++    size_t n = fread(stamp, 1, sizeof(stamp) - 1, f);
++    stamp[n] = 0;
++    fclose(f);
++  }
++  mrb_bool same_build = strcmp(stamp, cache_build) == 0;
++  if (same_build) {
++    if (!(d = opendir(dir))) return;
++    while ((e = readdir(d))) files++;
++    closedir(d);
++    if (files <= CACHE_MAX_FILES) return;
++  }
++
++  if ((d = opendir(dir))) {
++    while ((e = readdir(d))) {
++      size_t n = strlen(e->d_name);
++      if (n > 4 && (strcmp(e->d_name + n - 4, ".mrb") == 0 || strcmp(e->d_name + n - 4, ".tmp") == 0)) {
++        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
++        remove(path);
++      }
++    }
++    closedir(d);
++  }
++  snprintf(path, sizeof(path), "%s/build.txt", dir);
++  if ((f = fopen(path, "wb"))) {
++    fputs(cache_build, f);
++    fclose(f);
++  }
++}
++#endif
++
++MRB_API void
++mrb_compat_set_cache_dir(const char *dir)
++{
++  free(compat_cache_dir);
++  compat_cache_dir = NULL;
++  compat_cache_stores = 0;
++  if (dir && *dir) {
++    size_t n = strlen(dir);
++    cache_prune(dir);
++    compat_cache_dir = (char*)malloc(n + 1);
++    if (compat_cache_dir) memcpy(compat_cache_dir, dir, n + 1);
++  }
++}
++
++#define FNV_PRIME 0x100000001b3ULL
++static uint64_t
++fnv(uint64_t h, const void *data, size_t len)
++{
++  const uint8_t *b = (const uint8_t*)data;
++  while (len--) { h ^= *b++; h *= FNV_PRIME; }
++  return h;
++}
++static uint64_t
++fnv_int(uint64_t h, int64_t v)
++{
++  return fnv(h, &v, sizeof(v));
++}
++static uint64_t
++fnv_str(uint64_t h, const char *s)
++{
++  if (!s) return fnv_int(h, -1);
++  size_t n = strlen(s);
++  h = fnv_int(h, (int64_t)n);
++  return fnv(h, s, n);
++}
++
++static void
++cache_key(mrb_state *mrb, const char *s, size_t len, mrb_ccontext *c, char out[40])
++{
++  const char *salt = cache_build;
++  uint64_t h = 0xcbf29ce484222325ULL;
++  uint64_t h2;
++  const struct RProc *u;
++
++  h = fnv_str(h, salt);
++  h = fnv_int(h, (int64_t)len);
++  h = fnv(h, s, len);
++  if (c) {
++    h = fnv_str(h, c->filename);
++    h = fnv_int(h, c->lineno);
++    h = fnv_int(h, c->no_optimize);
++    h = fnv_int(h, c->no_ext_ops);
++    h = fnv_int(h, c->keep_lv);
++    h = fnv_int(h, c->slen);
++    for (int i = 0; c->syms && i < c->slen; i++) h = fnv_str(h, mrb_sym_name(mrb, c->syms[i]));
++    for (u = c->upper; u && !MRB_PROC_CFUNC_P(u); u = u->upper) {
++      const mrb_irep *ir = u->body.irep;
++      h = fnv_int(h, 0x5ca1ab1e);
++      h = fnv_int(h, (int64_t)(u->flags & (MRB_PROC_SCOPE | MRB_PROC_STRICT)));
++      h = fnv_int(h, u->upper != NULL);
++      if (!ir) { h = fnv_int(h, -2); continue; }
++      h = fnv_int(h, ir->nlocals);
++      h = fnv_int(h, ir->lv != NULL);
++      for (int i = 0; ir->lv && i + 1 < ir->nlocals; i++) {
++        h = fnv_str(h, ir->lv[i] ? mrb_sym_name(mrb, ir->lv[i]) : NULL);
++      }
++    }
++  }
++  else {
++    h = fnv_int(h, -3);
++  }
++  /* A second, differently seeded pass makes an accidental collision negligible. */
++  h2 = fnv(fnv_int(0x84222325cbf29ce4ULL, (int64_t)len), s, len) ^ h;
++  snprintf(out, 40, "%016llx%016llx", (unsigned long long)h, (unsigned long long)h2);
++}
++
++static mrb_irep*
++cache_load(mrb_state *mrb, const char *key)
++{
++  char path[512];
++  FILE *f;
++  long size;
++  uint8_t *bin;
++  mrb_irep *mir = NULL;
++
++  snprintf(path, sizeof(path), "%s/%s.mrb", compat_cache_dir, key);
++  f = fopen(path, "rb");
++  if (!f) return NULL;
++  if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 22 && fseek(f, 0, SEEK_SET) == 0) {
++    bin = (uint8_t*)mrb_malloc(mrb, (size_t)size);
++    if (fread(bin, 1, (size_t)size, f) == (size_t)size && memcmp(bin, "RITE", 4) == 0) {
++      mir = mrb_read_irep_buf(mrb, bin, (size_t)size);
++    }
++    mrb_free(mrb, bin);
++  }
++  fclose(f);
++  return mir;
++}
++
++static void
++cache_store(const char *key, const uint8_t *bin, size_t size)
++{
++  char path[512], tmp[520];
++  FILE *f;
++
++  if (compat_cache_stores >= CACHE_MAX_STORES) return;
++  compat_cache_stores++;
++  snprintf(path, sizeof(path), "%s/%s.mrb", compat_cache_dir, key);
++  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
++  f = fopen(tmp, "wb");
++  if (!f) return;
++  if (fwrite(bin, 1, size, f) != size) {
++    fclose(f);
++    remove(tmp);
++    return;
++  }
++  if (fclose(f) != 0) { remove(tmp); return; }
++  remove(path);
++  if (rename(tmp, path) != 0) remove(tmp);
++}
++#endif
++
++/* The local variable names of a cache hit's top-level irep. */
++static void
++update_context_locals_from_mir(mrb_state *mrb, mrb_ccontext *c, const mrb_irep *mir)
++{
++  int count = 0;
++  if (!c || !mir || !mir->lv) return;
++  for (int i = 0; i + 1 < mir->nlocals; i++) if (mir->lv[i]) count++;
++  if (count == 0) return;
++  c->syms = (mrb_sym*)mrb_realloc(mrb, c->syms, sizeof(mrb_sym) * count);
++  c->slen = count;
++  count = 0;
++  for (int i = 0; i + 1 < mir->nlocals; i++) if (mir->lv[i]) c->syms[count++] = mir->lv[i];
++}
++
+ static void
+ copy_context_to_mrc(mrc_ccontext *dst, const mrb_ccontext *src)
+ {
+@@ -189,6 +421,27 @@ parse_source(mrb_state *mrb, const char *s, size_t len, mrb_ccontext *c)
+   p->s = (const char*)source;
+   p->send = (const char*)source + len;
+ 
++#ifndef MRB_NO_STDIO
++  if (compat_cache_dir && (!c || (!c->dump_result && !c->no_exec && !c->partial_hook))) {
++    mrb_irep *mir;
++    uint64_t t0 = compat_now();
++    cache_key(mrb, s, len, c, p->buf);
++    mir = cache_load(mrb, p->buf);
++    compat_load_ms += compat_now() - t0;
++    if (mir) {
++      compat_hits++;
++      p->buf[0] = '\0';
++      p->cells = (mrb_ast_node*)mir;
++      p->tree = (mrb_ast_node*)mir;
++      update_context_locals_from_mir(mrb, c, mir);
++      if (c) c->parser_nerr = 0;
++      return p;
++    }
++    compat_misses++;
++  }
++  uint64_t t_parse = compat_now();
++#endif
++
+   mc = mrc_ccontext_new(mrb);
+   copy_context_to_mrc(mc, c);
+   p->ylval = mc;
+@@ -196,6 +449,9 @@ parse_source(mrb_state *mrb, const char *s, size_t len, mrb_ccontext *c)
+   parse_source = source;
+   irep = mrc_load_string_cxt(mc, &parse_source, len);
+   update_context_locals_from_irep(mrb, c, mc, irep);
++#ifndef MRB_NO_STDIO
++  compat_compile_ms += compat_now() - t_parse;
++#endif
+   p->tree = (mrb_ast_node*)irep;
+   copy_diagnostics_to_parser(mrb, p, mc);
+   if (c) {
+@@ -337,7 +593,10 @@ mrb_parser_free(struct mrb_parser_state *p)
+   if (!p) return;
+   mrb = p->mrb;
+   mc = (mrc_ccontext*)p->ylval;
+-  if (mc && p->tree) {
++  if (p->cells) {
++    mrb_irep_decref(mrb, (mrb_irep*)p->cells);
++  }
++  else if (mc && p->tree) {
+     mrc_irep_free(mc, (mrc_irep*)p->tree);
+   }
+   if (mc) {
+@@ -364,6 +623,8 @@ mrb_parser_parse(struct mrb_parser_state *p, mrb_ccontext *c)
+   len = (size_t)(p->send - p->s);
+   parsed = parse_source(p->mrb, p->s, len, c);
+   p->tree = parsed->tree;
++  p->cells = parsed->cells;
++  memcpy(p->buf, parsed->buf, sizeof(p->buf));
+   p->ylval = parsed->ylval;
+   p->nerr = parsed->nerr;
+   p->nwarn = parsed->nwarn;
+@@ -378,6 +639,7 @@ mrb_parser_parse(struct mrb_parser_state *p, mrb_ccontext *c)
+   p->send = parsed->send;
+   parsed->s = parsed->send = NULL;
+   parsed->tree = NULL;
++  parsed->cells = NULL;
+   parsed->ylval = NULL;
+   memset(parsed->error_buffer, 0, sizeof(parsed->error_buffer));
+   memset(parsed->warn_buffer, 0, sizeof(parsed->warn_buffer));
+@@ -467,15 +729,40 @@ mrb_generate_code(mrb_state *mrb, struct mrb_parser_state *p)
+   uint8_t flags = MRC_COMPAT_DUMP_DEBUG_INFO;
+ 
+   if (!p || !p->tree || p->nerr) return NULL;
++  if (p->cells) {
++    mir = (mrb_irep*)p->cells;
++    p->cells = NULL;
++    p->tree = NULL;
++    proc = mrb_proc_new(mrb, mir);
++    mrb_irep_decref(mrb, mir);
++    proc->c = NULL;
++    proc->upper = p->upper;
++    return proc;
++  }
+   mc = (mrc_ccontext*)p->ylval;
+   irep = (mrc_irep*)p->tree;
+-  if (mrc_dump_irep(mc, irep, flags, &bin, &bin_size) != MRC_COMPAT_DUMP_OK) {
+-    report_roundtrip_error(mc, "irep dump error");
+-    return NULL;
++  uint64_t t_gen = compat_now();
++  {
++    int rc = mrc_dump_irep(mc, irep, flags, &bin, &bin_size);
++    if (rc != MRC_COMPAT_DUMP_OK) {
++#ifndef MRB_NO_STDIO
++      /* Always logged: eval turns this into a bare "codegen error". */
++      fprintf(stderr, "%s: irep dump error %d (size %lu)\n", mc->filename ? mc->filename : "-", rc, (unsigned long)bin_size);
++#endif
++      report_roundtrip_error(mc, "irep dump error");
++      return NULL;
++    }
+   }
+   mir = mrb_read_irep_buf(mrb, bin, bin_size);
++#ifndef MRB_NO_STDIO
++  if (mir && compat_cache_dir && p->buf[0]) cache_store(p->buf, bin, bin_size);
++#endif
++  compat_compile_ms += compat_now() - t_gen;
+   mrc_free(mc, bin);
+   if (!mir) {
++#ifndef MRB_NO_STDIO
++    fprintf(stderr, "%s: irep load error (size %lu)\n", mc->filename ? mc->filename : "-", (unsigned long)bin_size);
++#endif
+     report_roundtrip_error(mc, "irep load error");
+     return NULL;
+   }
+@@ -633,6 +920,13 @@ mrb_parser_foreach_top_variable(mrb_state *mrb, struct mrb_parser_state *p, mrb_
+   uint16_t i;
+ 
+   if (!p || !p->tree || !func) return;
++  if (p->cells) {
++    const mrb_irep *mir = (const mrb_irep*)p->cells;
++    for (i = 0; mir->lv && i + 1 < mir->nlocals; i++) {
++      if (mir->lv[i] && !func(mrb, mir->lv[i], user)) return;
++    }
++    return;
++  }
+   mc = (mrc_ccontext*)p->ylval;
+   irep = (mrc_irep*)p->tree;
+   if (!mc || !irep || !irep->lv) return;
+diff --git a/mrbgems/mruby-eval/src/eval.c b/mrbgems/mruby-eval/src/eval.c
+index 9d87cee..58c1f24 100644
+--- a/mrbgems/mruby-eval/src/eval.c
++++ b/mrbgems/mruby-eval/src/eval.c
+@@ -19,7 +19,8 @@ typedef mrb_bool mrb_parser_foreach_top_variable_func(mrb_state *mrb, mrb_sym sy
+ void mrb_parser_foreach_top_variable(mrb_state *mrb, struct mrb_parser_state *p, mrb_parser_foreach_top_variable_func *func, void *user);
+ 
+ static struct RProc*
+-create_proc_from_string(mrb_state *mrb, const char *s, mrb_int len, mrb_value binding, const char *file, mrb_int line)
++create_proc_from_string(mrb_state *mrb, const char *s, mrb_int len, mrb_value binding, const char *file, mrb_int line,
++                        struct mrb_parser_state *parsed, mrb_ccontext *parsed_cxt)
+ {
+   mrb_ccontext *cxt;
+   struct mrb_parser_state *p;
+@@ -59,15 +60,22 @@ create_proc_from_string(mrb_state *mrb, const char *s, mrb_int len, mrb_value bi
+     file = "(eval)";
+   }
+ 
+-  cxt = mrb_ccontext_new(mrb);
+-  cxt->lineno = (uint16_t)line;
++  if (parsed) {
++    /* already compiled by binding_eval_prepare, with the same settings and scope */
++    cxt = parsed_cxt;
++    p = parsed;
++  }
++  else {
++    cxt = mrb_ccontext_new(mrb);
++    cxt->lineno = (uint16_t)line;
+ 
+-  mrb_ccontext_filename(mrb, cxt, file);
+-  cxt->capture_errors = TRUE;
+-  cxt->no_optimize = TRUE;
+-  cxt->upper = scope && MRB_PROC_CFUNC_P(scope) ? NULL : scope;
++    mrb_ccontext_filename(mrb, cxt, file);
++    cxt->capture_errors = TRUE;
++    cxt->no_optimize = TRUE;
++    cxt->upper = scope && MRB_PROC_CFUNC_P(scope) ? NULL : scope;
+ 
+-  p = mrb_parse_nstring(mrb, s, len, cxt);
++    p = mrb_parse_nstring(mrb, s, len, cxt);
++  }
+ 
+   /* only occur when memory ran out */
+   if (!p) {
+@@ -188,6 +196,7 @@ struct expand_lvspace {
+   mrb_irep *irep;
+   struct REnv *env;
+   int numvar;
++  int total;
+   mrb_sym syms[LV_BUFFERS];
+ };
+ 
+@@ -201,6 +210,7 @@ expand_lvspace(mrb_state *mrb, mrb_sym sym, void *user)
+   if (symname && symlen > 0) {
+     if (symname[0] != '&' && symname[0] != '*') {
+       p->syms[p->numvar++] = sym;
++      p->total++;
+       if (p->numvar >= LV_BUFFERS) {
+         mrb_proc_merge_lvar(mrb, p->irep, p->env, p->numvar, p->syms, NULL);
+         p->numvar = 0;
+@@ -216,6 +226,7 @@ struct binding_eval_prepare_body {
+   const char *file;
+   mrb_ccontext *cxt;
+   struct mrb_parser_state *pstate;
++  mrb_bool reusable;   /* compiled code defines no new top-level variables: use it as is */
+ };
+ 
+ static mrb_value
+@@ -228,34 +239,51 @@ binding_eval_prepare_body(mrb_state *mrb, void *opaque)
+     (mrb_irep*)p->cxt->upper->body.irep,
+     mrb_binding_extract_env(mrb, p->binding),
+     0,
++    0,
+     { 0 }
+   };
+   mrb_parser_foreach_top_variable(mrb, p->pstate, expand_lvspace, &args);
+   if (args.numvar > 0) {
+     mrb_proc_merge_lvar(mrb, args.irep, args.env, args.numvar, args.syms, NULL);
+   }
++  /* New variables went into the binding, so the code must be compiled again to see them as
++     its locals; otherwise this parse (a full compile under prism) is already the final one. */
++  p->reusable = (args.total == 0);
+ 
+   return mrb_nil_value();
+ }
+ 
+-static void
+-binding_eval_prepare(mrb_state *mrb, mrb_value binding, const char *expr, mrb_int exprlen, const char *file)
++/* Compiles the code for a binding and adds its new top-level variables to the binding.
++   Returns the parser state (and its context in *cxtp) when that compile can be used as is,
++   else NULL. */
++static struct mrb_parser_state*
++binding_eval_prepare(mrb_state *mrb, mrb_value binding, const char *expr, mrb_int exprlen, const char *file,
++                     mrb_int line, mrb_ccontext **cxtp)
+ {
+   struct binding_eval_prepare_body d = { binding };
+   const struct RProc *proc = mrb_binding_extract_proc(mrb, binding);
+   mrb_assert(!MRB_PROC_CFUNC_P(proc));
+ 
+   d.cxt = mrb_ccontext_new(mrb);
++  d.cxt->lineno = (uint16_t)line;
+   d.file = mrb_ccontext_filename(mrb, d.cxt, file ? file : "(eval)");
+   d.cxt->capture_errors = TRUE;
++  d.cxt->no_optimize = TRUE;
+   d.cxt->upper = proc;
++  d.reusable = FALSE;
+   d.pstate = mrb_parse_nstring(mrb, expr, exprlen, d.cxt);
+ 
+   mrb_value ret;
+   MRB_ENSURE(mrb, ret, binding_eval_prepare_body, &d) {
+-    if (d.pstate) mrb_parser_free(d.pstate);
+-    if (d.cxt) mrb_ccontext_free(mrb, d.cxt);
++    if (!d.reusable) {
++      if (d.pstate) mrb_parser_free(d.pstate);
++      if (d.cxt) mrb_ccontext_free(mrb, d.cxt);
++    }
+   }
++  (void)ret;
++  if (!d.reusable) return NULL;
++  *cxtp = d.cxt;
++  return d.pstate;
+ }
+ 
+ /*
+@@ -287,10 +315,12 @@ f_eval(mrb_state *mrb, mrb_value self)
+ 
+   mrb_get_args(mrb, "s|ozi", &s, &len, &binding, &file, &line);
+ 
++  struct mrb_parser_state *parsed = NULL;
++  mrb_ccontext *parsed_cxt = NULL;
+   if (!mrb_nil_p(binding)) {
+-    binding_eval_prepare(mrb, binding, s, len, file);
++    parsed = binding_eval_prepare(mrb, binding, s, len, file, line, &parsed_cxt);
+   }
+-  struct RProc *proc = create_proc_from_string(mrb, s, len, binding, file, line);
++  struct RProc *proc = create_proc_from_string(mrb, s, len, binding, file, line, parsed, parsed_cxt);
+   if (!mrb_nil_p(binding)) {
+     self = mrb_iv_get(mrb, binding, MRB_SYM(recv));
+   }
+@@ -337,7 +367,7 @@ object_eval(mrb_state *mrb, mrb_value self, mrb_bool class_eval)
+   mrb_get_args(mrb, "s|zi", &s, &len, &file, &line);
+ 
+   struct RClass *c = class_eval ? mrb_class_ptr(self) : mrb_singleton_class_ptr(mrb, self);
+-  struct RProc *proc = create_proc_from_string(mrb, s, len, mrb_nil_value(), file, line);
++  struct RProc *proc = create_proc_from_string(mrb, s, len, mrb_nil_value(), file, line, NULL, NULL);
+   MRB_PROC_SET_TARGET_CLASS(proc, c);
+   mrb_assert(!MRB_PROC_CFUNC_P(proc));
+   mrb_vm_ci_target_class_set(mrb->c->ci, c);
+diff --git a/mrbgems/mruby-pack/src/pack.c b/mrbgems/mruby-pack/src/pack.c
+index 3befe42..d4f66a3 100644
+--- a/mrbgems/mruby-pack/src/pack.c
++++ b/mrbgems/mruby-pack/src/pack.c
+@@ -485,6 +485,10 @@ unpack_long(mrb_state *mrb, const unsigned char *src, mrb_int srclen, mrb_value
+   else {
+ #ifndef MRB_INT64
+     if (UINT_OVERFLOW_P(ul)) {
++#ifdef MRB_USE_BIGINT  /* VxAce3DS: Ruby 1.9 returns a Bignum here */
++      mrb_ary_push(mrb, ary, mrb_bint_new_uint64(mrb, (uint64_t)ul));
++      return 4;
++#endif
+       u32tostr(msg, sizeof(msg), ul);
+       mrb_raisef(mrb, E_RANGE_ERROR, "cannot unpack to Integer: %s", msg);
+     }
+@@ -585,6 +589,10 @@ unpack_quad(mrb_state *mrb, const unsigned char *src, mrb_int srclen, mrb_value
+     int64_t sll = ull;
+ #ifndef MRB_INT64
+     if (INT_OVERFLOW_P(sll)) {
++#ifdef MRB_USE_BIGINT
++      mrb_ary_push(mrb, ary, mrb_bint_new_int64(mrb, sll));
++      return 8;
++#endif
+       i64tostr(msg, sizeof(msg), sll);
+       mrb_raisef(mrb, E_RANGE_ERROR, "cannot unpack to Integer: %s", msg);
+     }
+@@ -593,6 +601,10 @@ unpack_quad(mrb_state *mrb, const unsigned char *src, mrb_int srclen, mrb_value
+   }
+   else {
+     if (UINT_OVERFLOW_P(ull)) {
++#ifdef MRB_USE_BIGINT
++      mrb_ary_push(mrb, ary, mrb_bint_new_uint64(mrb, ull));
++      return 8;
++#endif
+       u64tostr(msg, sizeof(msg), ull);
+       mrb_raisef(mrb, E_RANGE_ERROR, "cannot unpack to Integer: %s", msg);
+     }
+diff --git a/src/class.c b/src/class.c
+index 38554ad..d933bed 100644
+--- a/src/class.c
++++ b/src/class.c
+@@ -1067,9 +1067,11 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
+ 
+   int flags = m.flags;
+   mrb_bool modfunc = FALSE;
+-  if (mid == MRB_SYM(initialize) ||
+-      mid == MRB_SYM(initialize_copy) ||
+-      mid == MRB_SYM_Q(respond_to_missing)) {
++  /* VxAce3DS: like CRuby, singleton classes are exempt (def self.initialize stays public) */
++  if (c->tt != MRB_TT_SCLASS &&
++      (mid == MRB_SYM(initialize) ||
++       mid == MRB_SYM(initialize_copy) ||
++       mid == MRB_SYM_Q(respond_to_missing))) {
+     MRB_SET_VISIBILITY_FLAGS(flags, MRB_METHOD_PRIVATE_FL);
+   }
+   else if ((flags & MT_VMASK) == MT_VDEFAULT) {
+diff --git a/src/kernel.c b/src/kernel.c
+index cadd3a3..49e1d77 100644
+--- a/src/kernel.c
++++ b/src/kernel.c
+@@ -549,7 +549,11 @@ mrb_f_raise(mrb_state *mrb, mrb_value self)
+   mrb->c->ci->mid = 0;
+   switch (argc) {
+   case 0:
+-    mrb_raise(mrb, E_RUNTIME_ERROR, "");
++    /* VxAce3DS: like CRuby, a bare `raise` re-raises the exception being handled ($!, set by
++     * OP_EXCEPT), so rescue-log-reraise handlers don't replace the real error with a blank one. */
++    exc = mrb_gv_get(mrb, mrb_intern_lit(mrb, "$!"));
++    if (mrb_obj_is_kind_of(mrb, exc, E_EXCEPTION)) mrb_exc_raise(mrb, exc);
++    mrb_raise(mrb, E_RUNTIME_ERROR, "unhandled exception");
+     break;
+   case 1:
+     if (mrb_string_p(exc)) {
+diff --git a/src/load.c b/src/load.c
+index de21a57..9bc36d0 100644
+--- a/src/load.c
++++ b/src/load.c
+@@ -148,6 +148,13 @@ irep_alloc_consolidated(mrb_state *mrb, uint16_t plen, uint16_t slen, uint16_t r
+   return irep;
+ }
+ 
++#ifndef MRB_NO_STDIO
++#include <stdio.h>
++#define LOADFAIL(what) (fprintf(stderr, "load.c:%d %s\n", __LINE__, what))
++#else
++#define LOADFAIL(what) ((void)0)
++#endif
++
+ static mrb_bool
+ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_t *len, uint8_t flags, mrb_irep **irepp)
+ {
+@@ -176,7 +183,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+      that cannot exist: OP_ENTER would clear nlocals slots of an nregs-sized
+      stack. The compiler never emits one, and nothing downstream asks again,
+      so the invariant is stated here, where the numbers arrive. */
+-  if (nlocals > nregs) return FALSE;
++  if (nlocals > nregs) { LOADFAIL("irep record"); return FALSE; }
+   rlen = bin_to_uint16(src);
+   src += sizeof(uint16_t);
+ 
+@@ -193,13 +200,13 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+     uint16_t pre_plen, pre_slen;
+     if (ilen > 0) {
+       size_t iseq_len;
+-      if (SIZE_ERROR_MUL(ilen, sizeof(mrb_code))) return FALSE;
++      if (SIZE_ERROR_MUL(ilen, sizeof(mrb_code))) { LOADFAIL("irep record"); return FALSE; }
+       iseq_len = sizeof(mrb_code) * ilen +
+                  sizeof(struct mrb_irep_catch_handler) * clen;
+-      if (src + iseq_len > end) return FALSE;
++      if (src + iseq_len > end) { LOADFAIL("irep record"); return FALSE; }
+       pool_start = src + iseq_len;
+     }
+-    if (!prescan_pool_syms(pool_start, end, &pre_plen, &pre_slen)) return FALSE;
++    if (!prescan_pool_syms(pool_start, end, &pre_plen, &pre_slen)) { LOADFAIL("irep record"); return FALSE; }
+     irep = irep_alloc_consolidated(mrb, pre_plen, pre_slen, rlen);
+   }
+   *irepp = irep;
+@@ -213,7 +220,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+     size_t data_len = sizeof(mrb_code) * irep->ilen +
+                       sizeof(struct mrb_irep_catch_handler) * irep->clen;
+     mrb_static_assert(sizeof(struct mrb_irep_catch_handler) == 13);
+-    if (src + data_len > end) return FALSE;
++    if (src + data_len > end) { LOADFAIL("irep record"); return FALSE; }
+     if ((flags & FLAG_SRC_MALLOC) == 0) {
+       irep->iseq = (mrb_code*)src;
+       irep->flags |= MRB_ISEQ_NO_FREE;
+@@ -229,7 +236,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+   /* POOL BLOCK */
+   plen = bin_to_uint16(src); /* number of pool */
+   src += sizeof(uint16_t);
+-  if (src > end) return FALSE;
++  if (src > end) { LOADFAIL("irep record"); return FALSE; }
+   if (plen > 0) {
+     pool = (mrb_irep_pool*)irep->pool; /* in consolidated block */
+ 
+@@ -240,7 +247,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+       switch (tt) { /* pool data */
+       case IREP_TT_INT32:
+         {
+-          if (src + sizeof(uint32_t) > end) return FALSE;
++          if (src + sizeof(uint32_t) > end) { LOADFAIL("irep record"); return FALSE; }
+           mrb_int v = (int32_t)bin_to_uint32(src);
+           src += sizeof(uint32_t);
+ #ifdef MRB_64BIT
+@@ -255,7 +262,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+       case IREP_TT_INT64:
+ #ifdef MRB_INT64
+         {
+-          if (src + sizeof(uint32_t)*2 > end) return FALSE;
++          if (src + sizeof(uint32_t)*2 > end) { LOADFAIL("irep record"); return FALSE; }
+           uint64_t i64 = bin_to_uint32(src);
+           src += sizeof(uint32_t);
+           i64 <<= 32;
+@@ -266,12 +273,12 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+         }
+         break;
+ #else
+-        return FALSE;
++        { LOADFAIL("irep record"); return FALSE; }
+ #endif
+ 
+       case IREP_TT_BIGINT:
+         pool_data_len = bin_to_uint8(src) + 2; /* pool data length */
+-        if (src + pool_data_len > end) return FALSE;
++        if (src + pool_data_len > end) { LOADFAIL("irep record"); return FALSE; }
+         else {
+           char *p;
+           pool[i].tt = IREP_TT_BIGINT;
+@@ -284,19 +291,19 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+ 
+       case IREP_TT_FLOAT:
+ #ifndef MRB_NO_FLOAT
+-        if (src + sizeof(double) > end) return FALSE;
++        if (src + sizeof(double) > end) { LOADFAIL("irep record"); return FALSE; }
+         pool[i].tt = tt;
+         pool[i].u.f = str_to_double(mrb, (const char*)src);
+         src += sizeof(double);
+         break;
+ #else
+-        return FALSE;           /* MRB_NO_FLOAT */
++        { LOADFAIL("irep record"); return FALSE; }           /* MRB_NO_FLOAT */
+ #endif
+ 
+       case IREP_TT_STR:
+         pool_data_len = bin_to_uint16(src); /* pool data length */
+         src += sizeof(uint16_t);
+-        if (src + pool_data_len + 1 > end) return FALSE;
++        if (src + pool_data_len + 1 > end) { LOADFAIL("irep record"); return FALSE; }
+         if (st) {
+           pool[i].tt = (pool_data_len<<2) | IREP_TT_SSTR;
+           pool[i].u.str = (const char*)src;
+@@ -313,7 +320,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+ 
+       default:
+         /* should not happen */
+-        return FALSE;
++        { LOADFAIL("irep record"); return FALSE; }
+       }
+       irep->plen = i+1;
+     }
+@@ -322,7 +329,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+   /* SYMS BLOCK */
+   irep->slen = bin_to_uint16(src);  /* syms length */
+   src += sizeof(uint16_t);
+-  if (src > end) return FALSE;
++  if (src > end) { LOADFAIL("irep record"); return FALSE; }
+   if (irep->slen > 0) {
+     syms = (mrb_sym*)irep->syms; /* in consolidated block */
+ 
+@@ -335,7 +342,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
+         continue;
+       }
+ 
+-      if (src + snl + 1 > end) return FALSE;
++      if (src + snl + 1 > end) { LOADFAIL("irep record"); return FALSE; }
+       if (flags & FLAG_SRC_MALLOC) {
+         syms[i] = mrb_intern(mrb, (char*)src, snl);
+       }
+@@ -416,13 +423,13 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+   int i;
+   mrb_irep_debug_info *debug;
+ 
+-  if (irep->debug_info) { return MRB_DUMP_INVALID_IREP; }
++  if (irep->debug_info) { { LOADFAIL("read_debug_record"); return MRB_DUMP_INVALID_IREP; } }
+ 
+   irep->debug_info = debug = (mrb_irep_debug_info*)mrb_calloc(mrb, 1, sizeof(mrb_irep_debug_info));
+   debug->pc_count = (uint32_t)irep->ilen;
+ 
+   if ((size_t)(end - bin) < sizeof(uint32_t) + sizeof(uint16_t)) {
+-    return MRB_DUMP_GENERAL_FAILURE;
++    { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+   }
+   record_size = (size_t)bin_to_uint32(bin);
+   bin += sizeof(uint32_t);
+@@ -437,7 +444,7 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+ 
+     /* fixed file header: start_pos(4) + filename_idx(2) + line_entry_count(4) + line_type(1) */
+     if ((size_t)(end - bin) < 2*sizeof(uint32_t) + sizeof(uint16_t) + sizeof(uint8_t)) {
+-      return MRB_DUMP_GENERAL_FAILURE;
++      { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+     }
+     file = (mrb_irep_debug_info_file*)mrb_calloc(mrb, 1, sizeof(*file));
+     debug->files[f_idx] = file;
+@@ -448,7 +455,7 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+     /* filename */
+     filename_idx = bin_to_uint16(bin);
+     bin += sizeof(uint16_t);
+-    if (filename_idx >= filenames_len) return MRB_DUMP_GENERAL_FAILURE;
++    if (filename_idx >= filenames_len) { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+     file->filename_sym = filenames[filename_idx];
+ 
+     file->line_entry_count = bin_to_uint32(bin);
+@@ -458,11 +465,11 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+     switch (file->line_type) {
+       case mrb_debug_line_ary: {
+         if (SIZE_ERROR_MUL(file->line_entry_count, sizeof(uint16_t))) {
+-          return MRB_DUMP_GENERAL_FAILURE;
++          { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+         }
+         size_t l = sizeof(uint16_t) * (size_t)file->line_entry_count;
+ 
+-        if (l > (size_t)(end - bin)) return MRB_DUMP_GENERAL_FAILURE;
++        if (l > (size_t)(end - bin)) { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+         uint16_t *ary = (uint16_t*)mrb_malloc(mrb, l);
+         for (l = 0; l < file->line_entry_count; l++) {
+           ary[l] = bin_to_uint16(bin);
+@@ -475,7 +482,7 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+         size_t c = (size_t)file->line_entry_count;
+         size_t n = sizeof(mrb_irep_debug_info_line);
+ 
+-        if (bin + c*n > end) return MRB_DUMP_GENERAL_FAILURE;
++        if (bin + c*n > end) { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+         mrb_irep_debug_info_line *flat_map = (mrb_irep_debug_info_line*)mrb_calloc(mrb, c, n);
+         for (size_t l = 0; l < file->line_entry_count; l++) {
+           flat_map[l].start_pos = bin_to_uint32(bin);
+@@ -489,23 +496,21 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
+       case mrb_debug_line_packed_map: {
+         size_t l = (size_t)file->line_entry_count;
+ 
+-        if (bin + l > end) return MRB_DUMP_GENERAL_FAILURE;
++        if (bin + l > end) { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+         uint8_t *packed_map = (uint8_t*)mrb_malloc(mrb, l);
+         memcpy(packed_map, bin, file->line_entry_count);
+         file->lines.packed_map = packed_map;
+         bin += file->line_entry_count;
+       } break;
+ 
+-      default: return MRB_DUMP_GENERAL_FAILURE;
++      default: { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+     }
+   }
+ 
+   diff = bin - start;
+   mrb_assert_int_fit(ptrdiff_t, diff, size_t, SIZE_MAX);
+ 
+-  if (record_size != (size_t)diff) {
+-    return MRB_DUMP_GENERAL_FAILURE;
+-  }
++  if (record_size != (size_t)diff) { LOADFAIL("read_debug_record"); return MRB_DUMP_GENERAL_FAILURE; }
+ 
+   for (i = 0; i < irep->rlen; i++) {
+     size_t len;
+@@ -535,20 +540,20 @@ read_section_debug(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *
+   struct rite_section_debug_header *header = (struct rite_section_debug_header*)bin;
+   bin += sizeof(struct rite_section_debug_header);
+ 
+-  if ((size_t)(end - bin) < sizeof(uint16_t)) return MRB_DUMP_GENERAL_FAILURE;
++  if ((size_t)(end - bin) < sizeof(uint16_t)) { LOADFAIL("read_section_debug"); return MRB_DUMP_GENERAL_FAILURE; }
+   uint16_t filenames_len = bin_to_uint16(bin);
+   bin += sizeof(uint16_t);
+   mrb_value filenames_obj = mrb_str_new(mrb, NULL, sizeof(mrb_sym) * (size_t)filenames_len);
+   mrb_sym *filenames = (mrb_sym*)RSTRING_PTR(filenames_obj);
+   for (uint16_t i = 0; i < filenames_len; i++) {
+     if ((size_t)(end - bin) < sizeof(uint16_t)) {
+-      result = MRB_DUMP_GENERAL_FAILURE;
++      { LOADFAIL("read_section_debug"); result = MRB_DUMP_GENERAL_FAILURE; }
+       goto debug_exit;
+     }
+     uint16_t f_len = bin_to_uint16(bin);
+     bin += sizeof(uint16_t);
+     if (bin + f_len > end) {
+-      result = MRB_DUMP_GENERAL_FAILURE;
++      { LOADFAIL("read_section_debug"); result = MRB_DUMP_GENERAL_FAILURE; }
+       goto debug_exit;
+     }
+     if (flags & FLAG_SRC_MALLOC) {
+@@ -567,7 +572,7 @@ read_section_debug(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *
+   diff = bin - start;
+   mrb_assert_int_fit(ptrdiff_t, diff, size_t, SIZE_MAX);
+   if ((uint32_t)diff != bin_to_uint32(header->section_size)) {
+-    result = MRB_DUMP_GENERAL_FAILURE;
++    { LOADFAIL("read_section_debug"); result = MRB_DUMP_GENERAL_FAILURE; }
+   }
+ 
+ debug_exit:
+@@ -580,12 +585,12 @@ read_lv_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_ire
+ {
+   const uint8_t *bin = start;
+ 
+-  if (irep->nlocals == 0) return MRB_DUMP_GENERAL_FAILURE;
++  if (irep->nlocals == 0) { LOADFAIL("read_lv_record"); return MRB_DUMP_GENERAL_FAILURE; }
+   mrb_sym *lv = (mrb_sym*)mrb_malloc(mrb, sizeof(mrb_sym) * (irep->nlocals - 1));
+   irep->lv = lv;
+ 
+   for (int i = 0; i + 1 < irep->nlocals; i++) {
+-    if (bin + sizeof(uint16_t) > end) return MRB_DUMP_READ_FAULT;
++    if (bin + sizeof(uint16_t) > end) { LOADFAIL("read_lv_record"); return MRB_DUMP_READ_FAULT; }
+     uint16_t const sym_idx = bin_to_uint16(bin);
+     bin += sizeof(uint16_t);
+     if (sym_idx == RITE_LV_NULL_MARK) {
+@@ -593,7 +598,7 @@ read_lv_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_ire
+     }
+     else {
+       if (sym_idx >= syms_len) {
+-        return MRB_DUMP_GENERAL_FAILURE;
++        { LOADFAIL("read_lv_record"); return MRB_DUMP_GENERAL_FAILURE; }
+       }
+       lv[i] = syms[sym_idx];
+     }
+@@ -635,17 +640,17 @@ read_section_lv(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *ire
+   header = (struct rite_section_lv_header const*)bin;
+   bin += sizeof(struct rite_section_lv_header);
+ 
+-  if ((size_t)(end - bin) < sizeof(uint32_t)) return MRB_DUMP_READ_FAULT;
++  if ((size_t)(end - bin) < sizeof(uint32_t)) { LOADFAIL("read_section_lv"); return MRB_DUMP_READ_FAULT; }
+   syms_len = bin_to_uint32(bin);
+   bin += sizeof(uint32_t);
+-  if (SIZE_ERROR_MUL(syms_len, sizeof(mrb_sym))) return MRB_DUMP_GENERAL_FAILURE;
++  if (SIZE_ERROR_MUL(syms_len, sizeof(mrb_sym))) { LOADFAIL("read_section_lv"); return MRB_DUMP_GENERAL_FAILURE; }
+   syms_obj = mrb_str_new(mrb, NULL, sizeof(mrb_sym) * (size_t)syms_len);
+   syms = (mrb_sym*)RSTRING_PTR(syms_obj);
+   for (i = 0; i < syms_len; i++) {
+-    if ((size_t)(end - bin) < sizeof(uint16_t)) return MRB_DUMP_READ_FAULT;
++    if ((size_t)(end - bin) < sizeof(uint16_t)) { LOADFAIL("read_section_lv"); return MRB_DUMP_READ_FAULT; }
+     uint16_t const str_len = bin_to_uint16(bin);
+     bin += sizeof(uint16_t);
+-    if (bin + str_len > end) return MRB_DUMP_READ_FAULT;
++    if (bin + str_len > end) { LOADFAIL("read_section_lv"); return MRB_DUMP_READ_FAULT; }
+     syms[i] = intern_func(mrb, (const char*)bin, str_len);
+     bin += str_len;
+   }
+@@ -657,7 +662,7 @@ read_section_lv(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *ire
+   diff = bin - start;
+   mrb_assert_int_fit(ptrdiff_t, diff, size_t, SIZE_MAX);
+   if ((uint32_t)diff != bin_to_uint32(header->section_size)) {
+-    result = MRB_DUMP_GENERAL_FAILURE;
++    { LOADFAIL("read_section_lv"); result = MRB_DUMP_GENERAL_FAILURE; }
+   }
+ 
+ lv_exit:
+@@ -711,6 +716,7 @@ read_irep(mrb_state *mrb, const uint8_t *bin, size_t bufsize, uint8_t flags)
+ 
+   result = read_binary_header(bin, bufsize, &bin_size, &flags);
+   if (result != MRB_DUMP_OK) {
++    LOADFAIL("header");
+     return NULL;
+   }
+ 
+@@ -719,7 +725,7 @@ read_irep(mrb_state *mrb, const uint8_t *bin, size_t bufsize, uint8_t flags)
+   while (bin_size > sizeof(struct rite_section_header)) {
+     section_header = (const struct rite_section_header*)bin;
+     uint32_t section_size = bin_to_uint32(section_header->section_size);
+-    if (bin_size < section_size) return NULL;
++    if (bin_size < section_size) { LOADFAIL("section size"); return NULL; }
+     if (memcmp(section_header->section_ident, RITE_SECTION_IREP_IDENT, sizeof(section_header->section_ident)) == 0) {
+       irep = read_section_irep(mrb, bin, bin_size, flags, &proc);
+       if (!irep) return NULL;
+@@ -728,6 +734,7 @@ read_irep(mrb_state *mrb, const uint8_t *bin, size_t bufsize, uint8_t flags)
+       if (!irep) return NULL;   /* corrupted data */
+       result = read_section_debug(mrb, bin, bin_size, irep, flags);
+       if (result < MRB_DUMP_OK) {
++        fprintf(stderr, "load.c: section result %d\n", result);
+         return NULL;
+       }
+     }
+@@ -735,6 +742,7 @@ read_irep(mrb_state *mrb, const uint8_t *bin, size_t bufsize, uint8_t flags)
+       if (!irep) return NULL;
+       result = read_section_lv(mrb, bin, bin_size, irep, flags);
+       if (result < MRB_DUMP_OK) {
++        fprintf(stderr, "load.c: section result %d\n", result);
+         return NULL;
+       }
+     }
+diff --git a/src/vm.c b/src/vm.c
+index c1faed2..5e5d57f 100644
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -21,6 +21,11 @@
+ #include <mruby/dump.h>
+ #include <mruby/internal.h>
+ 
++/* VxAce3DS: sampling profiler hook (runtime/source/prof.c). A timer thread sets the flag; the next
++ * method send calls back on the interpreter's own thread, where the call stack is safe to read. */
++volatile int mrb_vxace_prof_pending = 0;
++void (*mrb_vxace_prof_cb)(mrb_state *mrb) = NULL;
++
+ #ifdef MRB_NO_STDIO
+ #if defined(__cplusplus)
+ extern "C" {
+@@ -3478,6 +3483,8 @@ RETRY_TRY_BLOCK:
+         case MRB_TT_BREAK:
+         case MRB_TT_EXCEPTION:
+           exc = mrb_obj_value(mrb->exc);
++          /* VxAce3DS: like CRuby, rescue sets $! (games' error loggers read it) */
++          if (mrb->exc->tt == MRB_TT_EXCEPTION) mrb_gv_set(mrb, mrb_intern_lit(mrb, "$!"), exc);
+           break;
+         default:
+           mrb_assert(!"bad mrb_type");
+@@ -3608,6 +3615,7 @@ RETRY_TRY_BLOCK:
+     L_SENDB:
+     mid = irep->syms[b];
+     L_SENDB_SYM:
++    if (mrb_unlikely(mrb_vxace_prof_pending) && mrb_vxace_prof_cb) mrb_vxace_prof_cb(mrb);
+     {
+       mrb_method_t m;
+       mrb_value recv, blk;

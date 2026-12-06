@@ -4,6 +4,7 @@
 #include "heap.h"
 #include "loadscreen.h"
 #include "log.h"
+#include "prof.h"
 #include "savepath.h"
 #include "worker.h"
 #include "rgss/files.h"
@@ -150,7 +151,9 @@ int main(int argc, char** argv)
 		else log_printf("Warning: couldn't create %s (scripts will be compiled every launch)\n", BYTECODE_CACHE_PATH);
 		worker_init(is_new);
 		loadscreen_start();
+		prof_init();
 		ruby_run();
+		prof_exit();
 		loadscreen_stop();
 		worker_exit();
 		audio_shutdown();

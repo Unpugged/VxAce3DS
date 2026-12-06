@@ -20,3 +20,37 @@ opt = opt.sub(/\s-o-(?=\s|\z)/) { %Q[ -o "#{filename tmpout}"] }
 
 This is an upstream bug. It hits any Windows user whose path has a backslash followed by a digit, so it's worth
 reporting to mruby.
+
+## All local mruby changes as one patch: `mruby-local.patch`
+
+The `mruby/` submodule's working tree holds uncommitted changes. `mruby-local.patch` (made with `git diff` inside
+`mruby/`) has all of them, so they survive a fresh clone. To re-apply them, check out tag 4.1.0, then run this
+inside `mruby/`:
+
+```sh
+git apply ../mruby-local.patch
+```
+
+Regenerate the file after changing anything in `mruby/`: `git diff > ../mruby-local.patch`.
+
+What it changes, besides the `command.rb` fix above:
+
+- `mrbgems/mruby-compiler/src/mruby_compat.c`: a compiled-bytecode cache on the SD card, keyed by a hash of the
+  source (`mrb_compat_set_cache_dir`), with a size cap and hit/miss/time counters (`mrb_compat_cache_stats`,
+  `mrb_compat_set_clock`). Compile failures are always logged, because eval reduces them to a bare "codegen error".
+- `mrbgems/mruby-eval/src/eval.c`: `binding_eval_prepare` returns its parse when the code defines no new
+  top-level variables, and `create_proc_from_string` reuses it, so most evals compile once rather than twice.
+- `mrbgems/mruby-pack/src/pack.c`: with `MRB_USE_BIGINT`, unpacking 32-bit unsigned and 64-bit values returns a
+  Bignum, as Ruby 1.9 does, rather than raising.
+- `src/class.c`: `initialize`, `initialize_copy` and `respond_to_missing?` defined on a singleton class stay public,
+  as in CRuby (`def self.initialize`).
+- `src/kernel.c`: a bare `raise` re-raises `$!`, as in CRuby, rather than raising a blank RuntimeError.
+- `src/load.c`: each place that rejects an irep record logs why (`LOADFAIL`) to stderr.
+- `src/vm.c`: the load profiler's hook (see below).
+
+### `src/vm.c`: load profiler hook
+
+The runtime's profiler (`source/prof.c`) has to see which Ruby line is running during a long load. A sampler
+thread can't read the VM's state safely while it runs, so it sets the global `mrb_vxace_prof_pending` instead. At
+the next method call (`L_SENDB_SYM`), the VM calls `mrb_vxace_prof_cb(mrb)`, which walks the call stack on the
+VM's own thread. The check is one predicted-false branch on a volatile int.

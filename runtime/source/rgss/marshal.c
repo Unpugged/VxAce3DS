@@ -22,6 +22,7 @@
 #include <mruby/string.h>
 #include <mruby/variable.h>
 
+#include "prof.h"
 #include "rgss/binding.h"
 
 #define MARSHAL_MAJOR 4
@@ -515,7 +516,13 @@ static mrb_value m_load(mrb_state* mrb, mrb_value self)
 	mrb_get_args(mrb, "o|o", &src, &proc);
 	if (!mrb_nil_p(proc)) rgss_warn_once("Marshal.load with a proc");
 
-	if (mrb_string_p(src)) return rgss_marshal_load(mrb, src);
+	if (mrb_string_p(src))
+	{
+		uint64_t pt = prof_enter();
+		mrb_value v = rgss_marshal_load(mrb, src);
+		prof_leave(PROF_MARSHAL_LOAD, pt, NULL);
+		return v;
+	}
 
 	if (!mrb_respond_to(mrb, src, mrb_intern_lit(mrb, "read")))
 		mrb_raise(mrb, E_TYPE_ERROR, "instance of IO needed");
@@ -523,7 +530,9 @@ static mrb_value m_load(mrb_state* mrb, mrb_value self)
 	mrb_value data = mrb_funcall(mrb, src, "read", 0);
 	if (!mrb_string_p(data) || RSTRING_LEN(data) == 0) mrb_raise(mrb, mrb_class_get(mrb, "EOFError"), "end of file reached");
 	size_t used;
+	uint64_t pt = prof_enter();
 	mrb_value v = marshal_load_bytes(mrb, (const uint8_t*)RSTRING_PTR(data), RSTRING_LEN(data), &used);
+	prof_leave(PROF_MARSHAL_LOAD, pt, NULL);
 	if (mrb_integer_p(pos))
 		mrb_funcall(mrb, src, "pos=", 1, mrb_int_value(mrb, mrb_integer(pos) + (mrb_int)used));
 	return v;

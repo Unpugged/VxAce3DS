@@ -26,6 +26,7 @@
 #include <mruby/variable.h>
 
 #include "log.h"
+#include "prof.h"
 #include "savepath.h"
 #include "rgss/binding.h"
 #include "rgss/files.h"
@@ -199,6 +200,7 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 	mrb_get_args(mrb, "|o", &len);
 	RFile* f = file_get(mrb, self);
 	if (!f->readable) mrb_raise(mrb, io_error, "not opened for reading");
+	uint64_t pt = prof_enter();
 
 	if (!mrb_nil_p(len))
 	{
@@ -206,6 +208,7 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 		if (n < 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "negative length");
 		mrb_value s = mrb_str_new(mrb, NULL, n);
 		size_t got = fread(RSTRING_PTR(s), 1, (size_t)n, f->fp);
+		prof_leave(PROF_FILE_READ, pt, NULL);
 		if (got == 0 && n > 0) return mrb_nil_value();
 		RSTR_SET_LEN(mrb_str_ptr(s), got);
 		return s;
@@ -217,6 +220,7 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 	mrb_value s = mrb_str_new(mrb, NULL, end > pos ? end - pos : 0);
 	size_t got = end > pos ? fread(RSTRING_PTR(s), 1, (size_t)(end - pos), f->fp) : 0;
 	RSTR_SET_LEN(mrb_str_ptr(s), got);
+	prof_leave(PROF_FILE_READ, pt, NULL);
 	return s;
 }
 
@@ -298,7 +302,10 @@ static mrb_value f_exist(mrb_state* mrb, mrb_value self)
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
 	char real[800];
-	return mrb_bool_value(resolve_read(path, real, sizeof(real), false) || resolve_read(path, real, sizeof(real), true));
+	uint64_t pt = prof_enter();
+	bool r = resolve_read(path, real, sizeof(real), false) || resolve_read(path, real, sizeof(real), true);
+	prof_leave(PROF_FILE_STAT, pt, path);
+	return mrb_bool_value(r);
 }
 
 static mrb_value f_file_p(mrb_state* mrb, mrb_value self)
@@ -306,7 +313,10 @@ static mrb_value f_file_p(mrb_state* mrb, mrb_value self)
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
 	char real[800];
-	return mrb_bool_value(resolve_read(path, real, sizeof(real), false));
+	uint64_t pt = prof_enter();
+	bool r = resolve_read(path, real, sizeof(real), false);
+	prof_leave(PROF_FILE_STAT, pt, path);
+	return mrb_bool_value(r);
 }
 
 static mrb_value f_directory_p(mrb_state* mrb, mrb_value self)
@@ -314,7 +324,10 @@ static mrb_value f_directory_p(mrb_state* mrb, mrb_value self)
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
 	char real[800];
-	return mrb_bool_value(resolve_read(path, real, sizeof(real), true));
+	uint64_t pt = prof_enter();
+	bool r = resolve_read(path, real, sizeof(real), true);
+	prof_leave(PROF_FILE_STAT, pt, path);
+	return mrb_bool_value(r);
 }
 
 static mrb_value f_size(mrb_state* mrb, mrb_value self)
@@ -499,10 +512,12 @@ static mrb_value d_glob(mrb_state* mrb, mrb_value self)
 	mrb_int flags = 0;
 	mrb_get_args(mrb, "o|i&", &pats, &flags, &blk);
 	mrb_value out = mrb_ary_new(mrb), seen = mrb_hash_new(mrb);
+	uint64_t pt = prof_enter();
 	if (mrb_array_p(pats))
 		for (mrb_int i = 0; i < RARRAY_LEN(pats); i++) glob_one(mrb, mrb_string_cstr(mrb, RARRAY_PTR(pats)[i]), out, seen);
 	else
 		glob_one(mrb, mrb_string_cstr(mrb, pats), out, seen);
+	prof_leave(PROF_DIR_SCAN, pt, mrb_array_p(pats) ? "(several patterns)" : mrb_string_cstr(mrb, pats));
 	if (mrb_nil_p(blk)) return out;
 	for (mrb_int i = 0; i < RARRAY_LEN(out); i++) mrb_yield(mrb, blk, RARRAY_PTR(out)[i]);
 	return mrb_nil_value();
@@ -531,7 +546,9 @@ static mrb_value d_entries(mrb_state* mrb, mrb_value self)
 	mrb_value out = mrb_ary_new(mrb), seen = mrb_hash_new(mrb);
 	mrb_ary_push(mrb, out, mrb_str_new_lit(mrb, "."));
 	mrb_ary_push(mrb, out, mrb_str_new_lit(mrb, ".."));
+	uint64_t pt = prof_enter();
 	glob_one(mrb, pattern, out, seen);
+	prof_leave(PROF_DIR_SCAN, pt, path);
 	/* glob_one returns "path/name"; entries wants bare names. */
 	size_t plen = strlen(path) + 1;
 	for (mrb_int i = 2; i < RARRAY_LEN(out); i++)
@@ -551,10 +568,14 @@ static mrb_value k_load_data(mrb_state* mrb, mrb_value self)
 	char real[800];
 	if (!resolve_read(path, real, sizeof(real), false)) { errno = ENOENT; raise_errno(mrb, path); }
 	u64 t0 = osGetTime();
+	uint64_t pt = prof_enter();
 	mrb_value data = rgss_read_file(mrb, real);
 	if (mrb_nil_p(data)) raise_errno(mrb, path);
+	prof_leave(PROF_LOAD_READ, pt, path);
 	u64 t1 = osGetTime();
+	pt = prof_enter();
 	mrb_value v = rgss_marshal_load(mrb, data);
+	prof_leave(PROF_UNMARSHAL, pt, path);
 	u64 t2 = osGetTime();
 	if (t2 - t0 >= 300)
 		log_printf("load_data %s: read %llu ms, unmarshal %llu ms (%ld bytes)\n", path,

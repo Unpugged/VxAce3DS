@@ -11,6 +11,7 @@
 
 #include "loadscreen.h"
 #include "log.h"
+#include "prof.h"
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
 
@@ -445,6 +446,7 @@ bool graphics_update(void)
 	t_wait += (t1 - t0) + (t_last_end - t2);
 	t_build += t2 - t1;
 	timing_log();
+	prof_frame();
 	frame_count++;
 	return true;
 }
