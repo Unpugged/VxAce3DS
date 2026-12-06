@@ -111,6 +111,14 @@ int main(int argc, char** argv)
 	log_printf("Memory: heap %lu KB mapped (grows on demand), linear %lu KB, %lu KB free\n",
 		(unsigned long)(heap_mapped() / 1024), __ctru_linear_heap_size / 1024,
 		(unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024));
+	/* Memory type 0 is the 64 MB layout; 6 is the New 3DS's 124 MB one, which the CIA asks for. */
+	log_printf("Memory mode %lu: application region %lu KB (system %lu KB, base %lu KB)\n",
+		(unsigned long)osGetApplicationMemType(),
+		(unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024),
+		(unsigned long)(osGetMemRegionSize(MEMREGION_SYSTEM) / 1024),
+		(unsigned long)(osGetMemRegionSize(MEMREGION_BASE) / 1024));
+	if (is_new && osGetMemRegionSize(MEMREGION_APPLICATION) < 100u * 1024 * 1024)
+		log_printf("Warning: New 3DS but only the original 64 MB memory mode; big games may run out\n");
 
 	boot_step("Opening game data...");
 	Result rc = romfsInit();

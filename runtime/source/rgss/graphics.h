@@ -68,5 +68,8 @@ typedef struct
 void graphics_draw_quad(const Quad* q, const Clip* clip);
 void graphics_fill(const Clip* area, u32 color);
 
+/* A small solid magenta texture, drawn in place of graphics that couldn't get memory. */
+C3D_Tex* graphics_missing_tex(void);
+
 /* Frees textures released during the previous frame (bitmap.c). */
 void bitmap_free_pending(void);

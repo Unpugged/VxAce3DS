@@ -576,7 +576,12 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 
 static void upload_tile(Bitmap* b, BitmapTile* t)
 {
-	if (!restore_px(b)) { rgss_warn_once("couldn't reload an evicted image"); return; }
+	if (!restore_px(b))
+	{
+		rgss_warn_once("couldn't reload an evicted image (shown magenta)");
+		t->failed_at = draw_frame;
+		return;
+	}
 	GPU_TEXCOLOR fmt = tile_format(b, t);
 	if (t->created && t->tex.fmt != fmt)
 	{
@@ -593,7 +598,8 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		}
 		if (!ok)
 		{
-			rgss_warn_once("texture allocation failed (out of linear memory)");
+			rgss_warn_once("texture allocation failed (out of linear memory; shown magenta)");
+			t->failed_at = draw_frame;
 			return;
 		}
 		C3D_TexSetFilter(&t->tex, GPU_NEAREST, GPU_NEAREST);
@@ -606,6 +612,7 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 	worker_rows(swizzle_rows, &job, t->h, t->w);
 	C3D_TexFlush(&t->tex);
 	t->dirty = false;
+	t->failed_at = 0;
 }
 
 void bitmap_sync_rect(Bitmap* b, int x, int y, int w, int h)
@@ -624,7 +631,8 @@ void bitmap_sync_rect(Bitmap* b, int x, int y, int w, int h)
 			BitmapTile* t = &b->tiles[ty * b->tiles_x + tx];
 			/* Stamp first, so making room for this tile can't evict it or its neighbours. */
 			t->last_draw = draw_frame;
-			if (t->dirty) upload_tile(b, t);
+			/* After a failed upload, retry only every 30 frames: a failing image reload costs a file decode. */
+			if (t->dirty && (!t->failed_at || draw_frame - t->failed_at >= 30)) upload_tile(b, t);
 		}
 }
 

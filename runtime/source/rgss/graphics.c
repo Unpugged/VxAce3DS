@@ -91,6 +91,8 @@ static bool create_targets(void)
 	return true;
 }
 
+static C3D_Tex missing_tex;
+
 bool graphics_init(void)
 {
 	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { log_printf("C3D_Init failed\n"); return false; }
@@ -98,8 +100,17 @@ bool graphics_init(void)
 	C2D_Prepare();
 	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	if (!top) { log_printf("Couldn't create the top-screen target\n"); return false; }
+	if (!C3D_TexInit(&missing_tex, 8, 8, GPU_RGBA8)) { log_printf("No memory for the missing-texture texture\n"); return false; }
+	/* RGBA8 texels are stored as 0xRRGGBBAA words; a solid colour needs no swizzling. */
+	u32* texels = (u32*)missing_tex.data;
+	for (int i = 0; i < 64; i++) texels[i] = 0xFF00FFFF;
+	C3D_TexFlush(&missing_tex);
+	C3D_TexSetFilter(&missing_tex, GPU_NEAREST, GPU_NEAREST);
+	C3D_TexSetWrap(&missing_tex, GPU_REPEAT, GPU_REPEAT);
 	return create_targets();
 }
+
+C3D_Tex* graphics_missing_tex(void) { return &missing_tex; }
 
 void graphics_notice(const char* text, float seconds)
 {
@@ -137,6 +148,7 @@ static void draw_notice(void)
 void graphics_exit(void)
 {
 	destroy_targets();
+	C3D_TexDelete(&missing_tex);
 	if (notice_buf) { C2D_TextBufDelete(notice_buf); notice_buf = NULL; }
 	notice_active = false;
 	free(list);

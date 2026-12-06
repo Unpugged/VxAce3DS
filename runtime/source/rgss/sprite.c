@@ -231,7 +231,9 @@ static void sprite_draw_rows(Sprite* s, const RgssRect* sr, int ry0, int ry1, fl
 	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
 	{
 		BitmapTile* t = &b->tiles[i];
-		if (!t->created) continue;
+		float tw, th;
+		C3D_Tex* tex = bitmap_tile_tex(t, &tw, &th);
+		if (!tex) continue;
 		int x0 = sr->x > t->x ? sr->x : t->x, x1 = sr->x + sr->width < t->x + t->w ? sr->x + sr->width : t->x + t->w;
 		int y0 = ry0 > t->y ? ry0 : t->y, y1 = ry1 < t->y + t->h ? ry1 : t->y + t->h;
 		if (x0 >= x1 || y0 >= y1) continue;
@@ -239,12 +241,11 @@ static void sprite_draw_rows(Sprite* s, const RgssRect* sr, int ry0, int ry1, fl
 		/* Piece position inside the (possibly mirrored) source rect. */
 		int lx = mirror ? sr->width - (x1 - sr->x) : x0 - sr->x;
 		int ly = flip ? sr->height - (y1 - sr->y) : y0 - sr->y;
-		float tw = t->tex.width, th = t->tex.height;
 		float ul = (x0 - t->x) / tw, ur = (x1 - t->x) / tw;
 		float vt = 1.0f - (y0 - t->y) / th, vb = 1.0f - (y1 - t->y) / th;
 
 		Quad q = {
-			.tex = &t->tex,
+			.tex = tex,
 			.u0 = mirror ? ur : ul, .u1 = mirror ? ul : ur,
 			.v0 = flip ? vb : vt, .v1 = flip ? vt : vb,
 			.x = px + (lx - s->ox) * zx, .y = py + (ly - s->oy) * zy,

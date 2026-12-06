@@ -5,6 +5,7 @@
 #include <citro3d.h>
 
 #include "rgss/binding.h"
+#include "rgss/graphics.h"
 
 /* Largest texture a bitmap is split into. Power of two, at most 1024 (the GPU limit), and a
  * multiple of 32 (tilemap pieces must not cross tiles). Small tiles mean only what's on screen
@@ -17,7 +18,19 @@ typedef struct
 	int x, y, w, h;      /* area of the bitmap this tile covers */
 	bool created, dirty;
 	unsigned last_draw;  /* draw frame it was last synced for drawing in; 0 = never */
+	unsigned failed_at;  /* draw frame its upload last failed for lack of memory; 0 = it didn't */
 } BitmapTile;
+
+/* The texture to draw a tile with and its size for texture coordinates, or NULL if there is
+ * nothing to draw. A tile whose upload failed is drawn in solid magenta, so missing graphics are
+ * obvious instead of silently absent; it is retried every half second until memory frees up. */
+static inline C3D_Tex* bitmap_tile_tex(BitmapTile* t, float* tw, float* th)
+{
+	if (t->created) { *tw = t->tex.width; *th = t->tex.height; return &t->tex; }
+	if (!t->failed_at) return NULL;
+	*tw = t->w; *th = t->h;
+	return graphics_missing_tex();
+}
 
 typedef struct Bitmap
 {

@@ -83,10 +83,11 @@ static void blit(Bitmap* b, int sx, int sy, int w, int h, float dx, float dy, co
 	BitmapTile* t = &b->tiles[(sy / BITMAP_TILE) * b->tiles_x + sx / BITMAP_TILE];
 	if (t->dirty || t->last_draw == 0) bitmap_sync_rect(b, sx, sy, w, h);
 	else t->last_draw = b->last_draw;
-	if (!t->created) return;
-	float tw = t->tex.width, th = t->tex.height;
+	float tw, th;
+	C3D_Tex* tex = bitmap_tile_tex(t, &tw, &th);
+	if (!tex) return;
 	Quad q = {
-		.tex = &t->tex,
+		.tex = tex,
 		.u0 = (sx - t->x) / tw, .u1 = (sx + w - t->x) / tw,
 		.v0 = 1.0f - (sy - t->y) / th, .v1 = 1.0f - (sy + h - t->y) / th,
 		.x = dx, .y = dy, .w = (float)w, .h = (float)h,
