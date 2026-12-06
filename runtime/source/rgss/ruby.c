@@ -323,8 +323,8 @@ static void report_exception(mrb_state* mrb)
 
 /* While the game loads, it builds objects it keeps (classes, methods, data) and makes little
  * garbage, so collecting at mruby's usual pace (every time the heap grows by 2x) mostly re-marks
- * live objects. Collect at 4x growth until loading ends, then go back to the default. */
-#define GC_INTERVAL_LOADING 400
+ * live objects. Collect at 3x growth until loading ends, then go back to the default. */
+#define GC_INTERVAL_LOADING 300
 #define GC_INTERVAL_PLAYING 200
 static mrb_state* run_mrb;
 

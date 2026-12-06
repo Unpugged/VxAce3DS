@@ -9,15 +9,13 @@ module Kernel
     end
   end
   def rgss_stop; loop { Graphics.update }; end
-  # Scripts allocate a lot while they define classes but free almost nothing, so collecting during
-  # a load is wasted time: GC is off while each script runs. Slow scripts are logged by name.
+  # Slow scripts are logged by name. GC must stay on here: games like LonaRPG load their main
+  # loop (rgss_main) through load_script, so a script may never return.
   def load_script(file)
     t = Graphics.__ms
-    was_off = GC.disable
     begin
       eval(File.read(file), TOPLEVEL_BINDING, file)
     ensure
-      GC.enable unless was_off
       dt = Graphics.__ms - t
       print sprintf("slow script %s: %.0f ms\n", file, dt) if dt > 1000
     end
