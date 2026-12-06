@@ -42,8 +42,17 @@ static void defer_tex_delete(C3D_Tex* tex)
 {
 	if (pending_count == pending_cap)
 	{
-		pending_cap = pending_cap ? pending_cap * 2 : 64;
-		pending = realloc(pending, pending_cap * sizeof(C3D_Tex));
+		int cap = pending_cap ? pending_cap * 2 : 64;
+		C3D_Tex* p = realloc(pending, cap * sizeof(C3D_Tex));
+		if (!p)
+		{
+			/* No room to queue it: delete it now (at worst one frame shows a stale texel, not a crash). */
+			log_printf("Warning: couldn't queue a texture deletion; deleting it now\n");
+			C3D_TexDelete(tex);
+			return;
+		}
+		pending = p;
+		pending_cap = cap;
 	}
 	pending[pending_count++] = *tex;
 }
@@ -134,6 +143,8 @@ static Bitmap* oldest_evictable(int level)
 	for (Bitmap* b = all_bitmaps; b; b = b->next)
 	{
 		if (!b->px || !b->src) continue;
+		/* As in oldest_packable: an operation may be holding the two most recently used bitmaps' pixels. */
+		if (b->last_use + 2 > use_tick) continue;
 		bool current = gpu_current(b);
 		if (level == 0 && (!current || b->last_draw + 30 > draw_frame)) continue;
 		/* On screen and still needing its pixels for an upload: dropping them would mean a reload every frame. */
