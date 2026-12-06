@@ -273,7 +273,7 @@ static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 	if (sr.y + sr.height > b->height) sr.height = b->height - sr.y;
 	if (sr.width <= 0 || sr.height <= 0) return;
 
-	bitmap_sync(b);
+	bitmap_sync_rect(b, sr.x, sr.y, sr.width, sr.height);
 	if (s->wave_amp != 0) rgss_warn_once("Sprite wave effect");
 	if (s->tone->red != 0 || s->tone->green != 0 || s->tone->blue != 0 || s->tone->gray != 0)
 		rgss_warn_once("Sprite#tone");

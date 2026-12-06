@@ -6,14 +6,17 @@
 
 #include "rgss/binding.h"
 
-/* Largest texture a bitmap is split into. Power of two, at most 1024 (the GPU limit). */
-#define BITMAP_TILE 512
+/* Largest texture a bitmap is split into. Power of two, at most 1024 (the GPU limit), and a
+ * multiple of 32 (tilemap pieces must not cross tiles). Small tiles mean only what's on screen
+ * gets uploaded, little padding, and fine-grained eviction when linear memory runs short. */
+#define BITMAP_TILE 128
 
 typedef struct
 {
 	C3D_Tex tex;
 	int x, y, w, h;      /* area of the bitmap this tile covers */
 	bool created, dirty;
+	unsigned last_draw;  /* draw frame it was last synced for drawing in; 0 = never */
 } BitmapTile;
 
 typedef struct Bitmap
@@ -41,6 +44,8 @@ Bitmap* bitmap_get(mrb_state* mrb, mrb_value v);
 Bitmap* bitmap_get_drawable(mrb_state* mrb, mrb_value v);
 /* Uploads changed pixels to the GPU. Call before drawing. */
 void bitmap_sync(Bitmap* b);
+/* Like bitmap_sync, but only for the tiles covering (x, y, w, h) (already clipped to the bitmap). */
+void bitmap_sync_rect(Bitmap* b, int x, int y, int w, int h);
 void bitmap_mark_dirty(Bitmap* b, int x, int y, int w, int h);
 /* The pixels for reading / for changing (which makes them unevictable). Reload evicted pixels;
  * raise if that fails. Fetch them right before use: any allocation can evict them again. */

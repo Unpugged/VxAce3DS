@@ -109,10 +109,15 @@ static void drop_px(Bitmap* b)
 	live_bytes -= (size_t)b->width * b->height * 4;
 }
 
+/* Whether every tile that has ever been drawn has a current texture (tiles never drawn don't
+ * need one, so dropping the pixels costs nothing until they are). */
 static bool gpu_current(const Bitmap* b)
 {
 	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
-		if (!b->tiles[i].created || b->tiles[i].dirty) return false;
+	{
+		const BitmapTile* t = &b->tiles[i];
+		if (t->created ? t->dirty : t->last_draw != 0) return false;
+	}
 	return true;
 }
 
@@ -120,7 +125,9 @@ static unsigned use_tick;
 static int reload_count;
 
 /* The evictable bitmap whose pixels were needed longest ago, or NULL. Level 0 takes only bitmaps
- * whose textures are all current, level 1 also others not on screen, level 2 any. */
+ * whose textures are all current and that weren't drawn lately (if their textures get evicted,
+ * redrawing them would mean decoding the file again), level 1 also on-screen ones with current
+ * textures and off-screen ones without, level 2 any. */
 static Bitmap* oldest_evictable(int level)
 {
 	Bitmap* best = NULL;
@@ -128,7 +135,7 @@ static Bitmap* oldest_evictable(int level)
 	{
 		if (!b->px || !b->src) continue;
 		bool current = gpu_current(b);
-		if (level == 0 && !current) continue;
+		if (level == 0 && (!current || b->last_draw + 30 > draw_frame)) continue;
 		/* On screen and still needing its pixels for an upload: dropping them would mean a reload every frame. */
 		if (level == 1 && !current && b->last_draw + 2 > draw_frame) continue;
 		if (!best || b->last_use < best->last_use) best = b;
@@ -447,34 +454,38 @@ static int pow2(int v)
 	return p;
 }
 
-/* Out of linear memory: delete the textures of bitmaps not drawn this frame, least recently
- * drawn first, until about `need` bytes are free. The GPU has finished every earlier frame
- * (frames begin with SYNCDRAW), so they can go at once. They're re-uploaded if drawn again. */
+/* Out of linear memory: delete tile textures not drawn this frame, least recently drawn first,
+ * until `need` bytes plus some slack are free (the slack keeps it from running again for every
+ * tile). Tiles whose bitmap still has its pixels go a little sooner: bringing those back is a
+ * swizzle, not a file decode. The GPU has finished every earlier frame (frames begin with
+ * SYNCDRAW), so they can go at once. They're re-uploaded if drawn again. */
 static void gpu_evict(size_t need)
 {
 	int n = 0;
-	while (linearSpaceFree() < need + 64 * 1024)
+	size_t want = need + 512 * 1024;
+	while (linearSpaceFree() < want)
 	{
-		Bitmap* best = NULL;
+		BitmapTile* best = NULL;
+		long best_key = 0;
 		for (Bitmap* b = all_bitmaps; b; b = b->next)
 		{
-			if (b->last_draw == draw_frame || !b->tiles) continue;
-			bool any = false;
-			for (int i = 0; i < b->tiles_x * b->tiles_y && !any; i++) any = b->tiles[i].created;
-			if (any && (!best || b->last_draw < best->last_draw)) best = b;
+			if (!b->tiles) continue;
+			long penalty = b->px ? 0 : 30;
+			for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+			{
+				BitmapTile* t = &b->tiles[i];
+				if (!t->created || t->last_draw == draw_frame) continue;
+				long key = (long)t->last_draw + penalty;
+				if (!best || key < best_key) { best = t; best_key = key; }
+			}
 		}
 		if (!best) break;
-		for (int i = 0; i < best->tiles_x * best->tiles_y; i++)
-		{
-			BitmapTile* t = &best->tiles[i];
-			if (!t->created) continue;
-			C3D_TexDelete(&t->tex);
-			t->created = false;
-			t->dirty = true;
-		}
+		C3D_TexDelete(&best->tex);
+		best->created = false;
+		best->dirty = true;
 		n++;
 	}
-	if (n) log_printf("Freed the textures of %d off-screen bitmaps (linear free %lu KB)\n",
+	if (n) log_printf("Freed %d off-screen tile textures (linear free %lu KB)\n",
 		n, (unsigned long)(linearSpaceFree() / 1024));
 }
 
@@ -586,11 +597,29 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 	t->dirty = false;
 }
 
-void bitmap_sync(Bitmap* b)
+void bitmap_sync_rect(Bitmap* b, int x, int y, int w, int h)
 {
 	b->last_draw = draw_frame;
-	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
-		if (b->tiles[i].dirty) upload_tile(b, &b->tiles[i]);
+	if (w <= 0 || h <= 0) return;
+	int tx0 = x / BITMAP_TILE, tx1 = (x + w - 1) / BITMAP_TILE;
+	int ty0 = y / BITMAP_TILE, ty1 = (y + h - 1) / BITMAP_TILE;
+	if (tx0 < 0) tx0 = 0;
+	if (ty0 < 0) ty0 = 0;
+	if (tx1 >= b->tiles_x) tx1 = b->tiles_x - 1;
+	if (ty1 >= b->tiles_y) ty1 = b->tiles_y - 1;
+	for (int ty = ty0; ty <= ty1; ty++)
+		for (int tx = tx0; tx <= tx1; tx++)
+		{
+			BitmapTile* t = &b->tiles[ty * b->tiles_x + tx];
+			/* Stamp first, so making room for this tile can't evict it or its neighbours. */
+			t->last_draw = draw_frame;
+			if (t->dirty) upload_tile(b, t);
+		}
+}
+
+void bitmap_sync(Bitmap* b)
+{
+	bitmap_sync_rect(b, 0, 0, b->width, b->height);
 }
 
 void bitmap_mark_dirty(Bitmap* b, int x, int y, int w, int h)

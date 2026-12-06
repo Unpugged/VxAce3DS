@@ -75,11 +75,14 @@ static Tilemap* tilemap_get(mrb_state* mrb, mrb_value self)
 }
 
 /* Copies a w x h piece of b at (sx, sy) to screen (dx, dy). Pieces are 16 or 32 px and aligned,
- * so they never cross one of the bitmap's 512 px textures. */
+ * so they never cross one of the bitmap's tile textures. Only the tiles actually drawn get
+ * uploaded. */
 static void blit(Bitmap* b, int sx, int sy, int w, int h, float dx, float dy, const Clip* clip)
 {
 	if (sx < 0 || sy < 0 || sx + w > b->width || sy + h > b->height) return;
 	BitmapTile* t = &b->tiles[(sy / BITMAP_TILE) * b->tiles_x + sx / BITMAP_TILE];
+	if (t->dirty || t->last_draw == 0) bitmap_sync_rect(b, sx, sy, w, h);
+	else t->last_draw = b->last_draw;
 	if (!t->created) return;
 	float tw = t->tex.width, th = t->tex.height;
 	Quad q = {
@@ -192,7 +195,7 @@ static void tilemap_draw_layer(Tilemap* t, bool upper, float ox, float oy, const
 	const RgssTable* m = t->map_data;
 	if (!t->visible || !m || m->xsize <= 0 || m->ysize <= 0) return;
 	for (int i = 0; i < 9; i++)
-		if (usable(t, i)) bitmap_sync(t->bitmaps[i]);
+		if (usable(t, i)) bitmap_sync_rect(t->bitmaps[i], 0, 0, 0, 0);   /* stamps the frame; tiles sync in blit */
 	graphics_set_blend(0);
 
 	/* Screen x of map pixel px is px - t->ox + ox. */
