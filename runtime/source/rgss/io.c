@@ -44,12 +44,21 @@ static bool is_dir(const char* p) { return rgss_path_kind(p) == RGSS_PATH_DIR; }
 static bool device_path(const char* p) { return strchr(p, ':') != NULL; }
 
 /* Game-relative path with forward slashes and no leading "./". */
-static void clean_rel(const char* in, char* out, size_t size)
+static size_t clean_glob(const char* in, char* out, size_t size)
 {
 	size_t n = 0;
 	if (strncmp(in, "./", 2) == 0 || strncmp(in, ".\\", 2) == 0) in += 2;
 	for (; *in && n + 1 < size; in++) out[n++] = *in == '\\' ? '/' : *in;
 	out[n] = 0;
+	return n;
+}
+
+/* Same, minus trailing slashes: "dir/" means "dir", and the SD card's stat says a path ending in
+ * '/' doesn't exist. (Glob patterns keep theirs: one ending in a slash matches only folders.) */
+static void clean_rel(const char* in, char* out, size_t size)
+{
+	size_t n = clean_glob(in, out, size);
+	while (n > 1 && out[n - 1] == '/') out[--n] = 0;
 }
 
 /* Where to read `path` from; false (with out set to the romfs guess) if it doesn't exist. */
@@ -453,7 +462,7 @@ static void glob_walk(mrb_state* mrb, const char* real, const char* prefix, cons
 static void glob_one(mrb_state* mrb, const char* pattern, mrb_value out, mrb_value seen)
 {
 	char rel[512];
-	clean_rel(pattern, rel, sizeof(rel));
+	clean_glob(pattern, rel, sizeof(rel));
 	if (strpbrk(rel, "[{")) rgss_warn_once("Dir.glob with [ ] or { } patterns");
 
 	/* Literal leading folders are resolved directly; the walk starts at the first wildcard. */
