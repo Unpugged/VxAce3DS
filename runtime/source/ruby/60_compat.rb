@@ -28,7 +28,7 @@ TOPLEVEL_BINDING = binding unless defined?(TOPLEVEL_BINDING)
 # Profiler (temporary): wraps every method with "update" or "refresh" in its name on classes the
 # game defines or reopens, and every 5 s logs the methods that took the most time (inclusive).
 module VxProf
-  ON = true
+  ON = false
   BASE = Object.constants
   EXTRA = [:Sprite, :Window, :Plane, :Viewport, :Tilemap, :Bitmap]
   @t = {}

@@ -17,9 +17,10 @@
 
 /* libctru gives the linear (GPU) heap 32 MB by default and the rest to malloc. Only GPU textures,
  * vertex buffers and framebuffers live in linear memory, and games use far less of it than of the
- * main heap, which holds every bitmap's pixels and all Ruby objects. 12 MB proved too little for
- * big games (textures thrashed every frame), so 20 MB; heap.c halves it if that can't be had. */
-u32 __ctru_linear_heap_size = 20 * 1024 * 1024;
+ * main heap, which holds every bitmap's pixels and all Ruby objects. fix11 went back from 20 MB to
+ * 12 MB: in the 64 MB memory mode the extra 8 MB starved the main heap (NoMemoryError in fix10),
+ * and only ~6 MB of linear was in use. heap.c halves it if even this can't be had. */
+u32 __ctru_linear_heap_size = 12 * 1024 * 1024;
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;
@@ -112,7 +113,8 @@ int main(int argc, char** argv)
 	log_printf("Memory: heap %lu KB mapped (grows on demand), linear %lu KB, %lu KB free\n",
 		(unsigned long)(heap_mapped() / 1024), __ctru_linear_heap_size / 1024,
 		(unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024));
-	/* Memory type 0 is the 64 MB layout; 6 is the New 3DS's 124 MB one, which the CIA asks for. */
+	/* libctru: memory types 0-5 are Old 3DS layouts, 6-8 New 3DS ones. Mode 6 has been measured
+	 * at a 64 MB application region; the CIA asks for 124 MB, so the region size is what counts. */
 	log_printf("Memory mode %lu: application region %lu KB (system %lu KB, base %lu KB)\n",
 		(unsigned long)osGetApplicationMemType(),
 		(unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024),

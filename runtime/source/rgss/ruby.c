@@ -321,31 +321,22 @@ static void report_exception(mrb_state* mrb)
 		}
 }
 
-/* While the game loads, it builds objects it keeps (classes, methods, data) and makes little
- * garbage, so collecting at mruby's usual pace (every time the heap grows by 2x) mostly re-marks
- * live objects. Collect at 3x growth until loading ends, then go back to the default. */
-#define GC_INTERVAL_LOADING 300
-#define GC_INTERVAL_PLAYING 200
-static mrb_state* run_mrb;
-
+/* GC pacing is left at mruby's default (fix11): the 3x-during-loading tuning let the heap grow
+ * further before each collection, which a 64 MB memory mode can't afford. */
 void ruby_loading_done(void)
 {
-	if (run_mrb) run_mrb->gc.interval_ratio = GC_INTERVAL_PLAYING;
 }
 
 void ruby_run(void)
 {
 	mrb_state* mrb = mrb_open();
 	if (!mrb) { log_printf("mruby: out of memory\n"); return; }
-	run_mrb = mrb;
-	mrb->gc.interval_ratio = GC_INTERVAL_LOADING;
 	define_bindings(mrb);
 	mrb_load_irep(mrb, rgss_prelude);
 	if (mrb->exc)
 	{
 		log_printf("Runtime prelude failed:\n");
 		report_exception(mrb);
-		run_mrb = NULL;
 		mrb_close(mrb);
 		return;
 	}
@@ -370,7 +361,6 @@ void ruby_run(void)
 	free(code);
 
 	if (mrb->exc) report_exception(mrb);
-	run_mrb = NULL;
 	mrb_close(mrb);
 }
 
