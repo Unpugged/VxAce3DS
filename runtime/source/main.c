@@ -20,7 +20,7 @@
  * main heap, which holds every bitmap's pixels and all Ruby objects. fix11 went back from 20 MB to
  * 12 MB: in the 64 MB memory mode the extra 8 MB starved the main heap (NoMemoryError in fix10),
  * and only ~6 MB of linear was in use. heap.c halves it if even this can't be had. */
-u32 __ctru_linear_heap_size = 12 * 1024 * 1024;
+u32 __ctru_linear_heap_size = 12 * 1024 * 1024;   /* 64 MB mode; heap.c raises it with 124 MB */
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;
@@ -91,40 +91,6 @@ static void boot_step(const char* what)
 	gfxSwapBuffers();
 }
 
-/* On a New 3DS, Luma's process manager starts apps that ask for the 124 MB mode (memory type 6)
- * in that kernel layout, but when Home Menu launches them with its "Old 3DS app memory" flag it
- * caps the application resource limit at 64 MB. The other 60 MB of the region then sit unused.
- * The app may set its own resource limit (SetResourceLimitValues is in the RSF's SVC list), the
- * same call pm makes: the low half of the value is the commit limit, the high half is what Luma
- * writes to the shared config's application memory size. The heap grows on demand (heap.c), so
- * nothing else needs to change for the extra memory to be used. */
-static void raise_app_memory(bool is_new)
-{
-	const u32 want = 124u * 1024 * 1024;
-	if (!is_new || osGetApplicationMemType() != 6) return;
-	u32 before = osGetMemRegionSize(MEMREGION_APPLICATION);
-	if (before >= want) return;
-
-	Handle limit;
-	Result rc = svcGetResourceLimit(&limit, CUR_PROCESS_HANDLE);
-	if (R_FAILED(rc))
-	{
-		log_printf("Memory raise: GetResourceLimit failed 0x%08lX\n", rc);
-		return;
-	}
-	ResourceLimitType type = RESLIMIT_COMMIT;
-	s64 old_limit = 0, value = (s64)(want | ((u64)want << 32));
-	svcGetResourceLimitLimitValues(&old_limit, limit, &type, 1);
-	rc = svcSetResourceLimitValues(limit, &type, &value, 1);
-	s64 new_limit = 0;
-	svcGetResourceLimitLimitValues(&new_limit, limit, &type, 1);
-	svcCloseHandle(limit);
-	log_printf("Memory raise: result 0x%08lX, commit limit %lu -> %lu KB, region %lu -> %lu KB\n", rc,
-		(unsigned long)((u32)old_limit / 1024), (unsigned long)((u32)new_limit / 1024),
-		(unsigned long)(before / 1024),
-		(unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
-}
-
 int main(int argc, char** argv)
 {
 	osSetSpeedupEnable(true);   /* 804 MHz + L2 cache on New 3DS */
@@ -144,7 +110,10 @@ int main(int argc, char** argv)
 	APT_CheckNew3DS(&is_new);
 	if (!is_new) log_printf("Warning: this is not a New 3DS. VX Ace games will run very slowly.\n");
 
-	raise_app_memory(is_new);
+	if (heap_raise.tried)
+		log_printf("Memory raise: result 0x%08lX, commit limit %lu -> %lu KB, region %lu -> %lu KB\n",
+			heap_raise.rc, (unsigned long)(heap_raise.old_limit / 1024), (unsigned long)(heap_raise.new_limit / 1024),
+			(unsigned long)(heap_raise.region_before / 1024), (unsigned long)(heap_raise.region_after / 1024));
 
 	log_printf("Memory: heap %lu KB mapped (grows on demand), linear %lu KB, %lu KB free\n",
 		(unsigned long)(heap_mapped() / 1024), __ctru_linear_heap_size / 1024,

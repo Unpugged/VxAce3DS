@@ -29,6 +29,40 @@ extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap, __ctru_linear_heap
 void mappableInit(u32 addrMin, u32 addrMax);
 
 u32 heap_linear_wanted;
+HeapRaise heap_raise;
+
+#define FULL_APP (124u * 1024 * 1024)
+#define BIG_LINEAR (32u * 1024 * 1024)  /* linear heap when the full 124 MB is ours */
+
+/* On a New 3DS, Luma's process manager starts apps that ask for the 124 MB mode (memory type 6)
+ * in that kernel layout, but when Home Menu launches them with its "Old 3DS app memory" flag it
+ * caps the application resource limit at 64 MB, and the other 60 MB of the region sit unused.
+ * The app may set its own resource limit (SetResourceLimitValues is in the RSF's SVC list), the
+ * same call pm makes: the low half of the value is the commit limit, the high half is what Luma
+ * writes to the shared config's application memory size. This runs here, before the linear heap
+ * is allocated, so that the linear heap can be sized from the result. Memory types 6-8 only exist
+ * on a New 3DS, so no service (APT) is needed to tell. */
+static void raise_app_memory(void)
+{
+	if (osGetApplicationMemType() != 6) return;
+	u32 before = osGetMemRegionSize(MEMREGION_APPLICATION);
+	if (before >= FULL_APP) return;
+	heap_raise.tried = true;
+	heap_raise.region_before = before;
+
+	Handle limit;
+	heap_raise.rc = svcGetResourceLimit(&limit, CUR_PROCESS_HANDLE);
+	if (R_FAILED(heap_raise.rc)) return;
+	ResourceLimitType type = RESLIMIT_COMMIT;
+	s64 old_limit = 0, new_limit = 0, value = (s64)(FULL_APP | ((u64)FULL_APP << 32));
+	svcGetResourceLimitLimitValues(&old_limit, limit, &type, 1);
+	heap_raise.rc = svcSetResourceLimitValues(limit, &type, &value, 1);
+	svcGetResourceLimitLimitValues(&new_limit, limit, &type, 1);
+	svcCloseHandle(limit);
+	heap_raise.old_limit = (u32)old_limit;
+	heap_raise.new_limit = (u32)new_limit;
+	heap_raise.region_after = osGetMemRegionSize(MEMREGION_APPLICATION);
+}
 
 static u32 mapped_end;   /* first unmapped address after the heap */
 static char* brk;
@@ -38,6 +72,12 @@ static u32 round_page(u32 n) { return (n + PAGE - 1) & ~(PAGE - 1); }
 void __system_allocateHeaps(void)
 {
 	u32 tmp;
+	raise_app_memory();
+	/* With the full 124 MB (raised or given), graphics memory can be much bigger than the size
+	 * main.c sets for the 64 MB mode. */
+	if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 100u * 1024 * 1024 && __ctru_linear_heap_size < BIG_LINEAR)
+		__ctru_linear_heap_size = BIG_LINEAR;
+
 	__ctru_heap = OS_HEAP_AREA_BEGIN;
 	if (R_FAILED(svcControlMemory(&tmp, __ctru_heap, 0, INITIAL, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
 		svcBreak(USERBREAK_PANIC);

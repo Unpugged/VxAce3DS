@@ -11,3 +11,13 @@ size_t heap_used(void);
 
 /* The linear heap size main.c asked for; __ctru_linear_heap_size is smaller if boot had to settle for less. */
 extern u32 heap_linear_wanted;
+
+/* The New 3DS memory raise done at boot (heap.c), for main.c to log once logging is up. */
+typedef struct
+{
+	bool tried;           /* New 3DS memory type 6 with a capped region: the raise was attempted */
+	Result rc;
+	u32 old_limit, new_limit;   /* commit resource limit, bytes */
+	u32 region_before, region_after;
+} HeapRaise;
+extern HeapRaise heap_raise;
