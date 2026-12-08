@@ -19,6 +19,9 @@
 #include <mruby/string.h>
 
 #include "binding.h"
+#include "log.h"
+
+const char* rgss_last_read_path(void);
 
 enum
 {
@@ -195,7 +198,18 @@ static mrb_value json_decode(mrb_state* mrb, mrb_value self)
 	mrb_value keep = mrb_str_dup(mrb, str);
 	p.s = RSTRING_PTR(keep);
 	p.len = RSTRING_LEN(keep);
-	return parse(&p);
+	mrb_value r = parse(&p);
+	if (mrb_nil_p(r))
+	{
+		/* Diagnostic: name the input that decoded to nil (usually empty or cut-off text). */
+		char head[49];
+		mrb_int n = p.len < 48 ? p.len : 48;
+		for (mrb_int i = 0; i < n; i++) head[i] = (p.s[i] >= 32 && p.s[i] < 127) ? p.s[i] : '.';
+		head[n] = 0;
+		log_printf("JSON.decode gave nil: len=%d stopped at %d, last File#read %s, starts \"%s\"\n",
+			(int)p.len, (int)p.i, rgss_last_read_path(), head);
+	}
+	return r;
 }
 
 void rgss_init_json(mrb_state* mrb)

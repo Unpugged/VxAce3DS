@@ -114,7 +114,7 @@ int main(int argc, char** argv)
 		(unsigned long)(heap_mapped() / 1024), __ctru_linear_heap_size / 1024,
 		(unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024));
 	/* libctru: memory types 0-5 are Old 3DS layouts, 6-8 New 3DS ones. Mode 6 has been measured
-	 * at a 64 MB application region; the CIA asks for 124 MB, so the region size is what counts. */
+	 * at a 64 MB application region on hardware, while Azahar gives 124 MB; the region size is what counts. */
 	log_printf("Memory mode %lu: application region %lu KB (system %lu KB, base %lu KB)\n",
 		(unsigned long)osGetApplicationMemType(),
 		(unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024),

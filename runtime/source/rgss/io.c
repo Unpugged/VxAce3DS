@@ -105,6 +105,37 @@ static void raise_errno(mrb_state* mrb, const char* path)
 	mrb_raisef(mrb, io_error, "%s - %s", strerror(errno), path);
 }
 
+/* Reads want bytes from f (at offset start) into dst, in pieces, through a small static buffer.
+ * Under memory pressure a big read straight into a heap buffer came back with 0 bytes
+ * (Map087: "marshal data too short"). The FS service always reads into this one fixed
+ * buffer instead, and we copy each piece out. Retries a piece that comes back empty. */
+static char read_bounce[64 * 1024] __attribute__((aligned(64)));
+
+static size_t read_chunked(FILE* f, long start, char* dst, size_t want, const char* path)
+{
+	size_t got = 0;
+	int tries = 0;
+	while (got < want)
+	{
+		size_t piece = want - got;
+		if (piece > sizeof(read_bounce)) piece = sizeof(read_bounce);
+		size_t r = fread(read_bounce, 1, piece, f);
+		if (r > 0)
+		{
+			memcpy(dst + got, read_bounce, r);
+			got += r;
+			tries = 0;
+			continue;
+		}
+		log_printf("read piece empty: %s at %u of %u (eof %d err %d errno %d try %d)\n", path,
+			(unsigned)got, (unsigned)want, feof(f), ferror(f), errno, tries);
+		if (++tries > 3) break;
+		clearerr(f);
+		if (fseek(f, start + (long)got, SEEK_SET) != 0) break;
+	}
+	return got;
+}
+
 /* Reads a whole file into a Ruby string, or nil if it can't be opened. */
 mrb_value rgss_read_file(mrb_state* mrb, const char* path)
 {
@@ -114,7 +145,10 @@ mrb_value rgss_read_file(mrb_state* mrb, const char* path)
 	long n = ftell(f);
 	fseek(f, 0, SEEK_SET);
 	mrb_value s = mrb_str_new(mrb, NULL, n > 0 ? n : 0);
-	size_t got = n > 0 ? fread(RSTRING_PTR(s), 1, (size_t)n, f) : 0;
+	size_t got = n > 0 ? read_chunked(f, 0, RSTRING_PTR(s), (size_t)n, path) : 0;
+	if (n > 0 && got < (size_t)n)
+		log_printf("read_file short: %s got %u of %ld (buf %p)\n", path, (unsigned)got, n,
+			(void*)RSTRING_PTR(s));
 	fclose(f);
 	RSTR_SET_LEN(mrb_str_ptr(s), got);
 	return s;
@@ -193,6 +227,10 @@ static mrb_value file_closed(mrb_state* mrb, mrb_value self)
 	return mrb_bool_value(!f || !f->fp);
 }
 
+/* Path of the last File#read with no length; json.c names it when a decode comes back nil. */
+static char last_read_path[256];
+const char* rgss_last_read_path(void) { return last_read_path; }
+
 /* read(length = nil): everything left (possibly ""), or up to length bytes (nil at EOF). */
 static mrb_value file_read(mrb_state* mrb, mrb_value self)
 {
@@ -213,14 +251,26 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 		RSTR_SET_LEN(mrb_str_ptr(s), got);
 		return s;
 	}
+	errno = 0;
 	long pos = ftell(f->fp);
-	fseek(f->fp, 0, SEEK_END);
+	int e1 = fseek(f->fp, 0, SEEK_END);
 	long end = ftell(f->fp);
-	fseek(f->fp, pos, SEEK_SET);
+	int e2 = fseek(f->fp, pos, SEEK_SET);
 	mrb_value s = mrb_str_new(mrb, NULL, end > pos ? end - pos : 0);
-	size_t got = end > pos ? fread(RSTRING_PTR(s), 1, (size_t)(end - pos), f->fp) : 0;
+	size_t want = end > pos ? (size_t)(end - pos) : 0;
+	mrb_value pv = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@path"));
+	snprintf(last_read_path, sizeof(last_read_path), "%s", mrb_string_p(pv) ? RSTRING_PTR(pv) : "?");
+	/* A short read cuts the text off (JSON.decode then gives nil); read_chunked logs and retries. */
+	size_t got = want ? read_chunked(f->fp, pos, RSTRING_PTR(s), want, last_read_path) : 0;
+	if (got < want)
+		log_printf("File#read short: %s got %u of %u\n", last_read_path, (unsigned)got, (unsigned)want);
 	RSTR_SET_LEN(mrb_str_ptr(s), got);
 	prof_leave(PROF_FILE_READ, pt, NULL);
+
+	/* Diagnostic: a failed seek or a short read used to come back as a silent "" or a cut-off string. */
+	if (pos < 0 || end < 0 || e1 || e2 || (long)got != (end > pos ? end - pos : 0) || got == 0)
+		log_printf("File#read problem: %s pos=%ld end=%ld seek=%d/%d got=%u errno=%d ferror=%d feof=%d\n",
+			last_read_path, pos, end, e1, e2, (unsigned)got, errno, ferror(f->fp), feof(f->fp));
 	return s;
 }
 
