@@ -48,6 +48,7 @@ CFLAGS	:=	-g -Wall -O2 -mword-relocations \
 			$(ARCH)
 
 CFLAGS	+=	$(INCLUDE) -D__3DS__
+CFLAGS	+=	-DRUNTIME_GIT=\"$(if $(RUNTIME_GIT),$(RUNTIME_GIT),unknown)\"
 
 ifneq ($(HAVE_MRUBY),)
 # Must match the defines the gems added to the libmruby build (see their mrbgem.rake), or the

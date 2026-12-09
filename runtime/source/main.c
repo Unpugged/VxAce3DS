@@ -100,6 +100,13 @@ int main(int argc, char** argv)
 	boot_step("VxAce3DS starting...");
 	bool logging = log_init();
 
+	/* RomFS first, so line 1 can say which CIA this is (RpgCiaBuilder writes Build= into rpgcia.ini). */
+	Result rc = romfsInit();
+	char build[128] = "(no label)", packaged[32] = "?", elf_md5[40] = "?";
+	manifest_get("Build", build, sizeof(build));
+	manifest_get("Packaged", packaged, sizeof(packaged));
+	manifest_get("RuntimeMd5", elf_md5, sizeof(elf_md5));
+	log_printf("BUILD: %s | packaged %s | runtime git " RUNTIME_GIT ", md5 %.8s\n", build, packaged, elf_md5);
 	log_printf("VxAce3DS runtime (built " __DATE__ " " __TIME__ ")\n");
 	if (!logging) boot_step("Warning: can't write sdmc:/rpgcia/vxace3ds/log.txt");
 	if (__ctru_linear_heap_size < heap_linear_wanted)
@@ -129,7 +136,6 @@ int main(int argc, char** argv)
 		log_printf("Warning: New 3DS but only the original 64 MB memory mode; big games may run out\n");
 
 	boot_step("Opening game data...");
-	Result rc = romfsInit();
 	if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
 
 	char saves[256];
