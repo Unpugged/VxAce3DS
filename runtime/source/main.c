@@ -100,7 +100,7 @@ int main(int argc, char** argv)
 	boot_step("VxAce3DS starting...");
 	bool logging = log_init();
 
-	/* RomFS first, so line 1 can say which CIA this is (RpgCiaBuilder writes Build= into rpgcia.ini). */
+	/* RomFS first, so line 1 can say which CIA this is (RpgPug writes Build= into rpgcia.ini). */
 	Result rc = romfsInit();
 	char build[128] = "(no label)", packaged[32] = "?", elf_md5[40] = "?";
 	manifest_get("Build", build, sizeof(build));

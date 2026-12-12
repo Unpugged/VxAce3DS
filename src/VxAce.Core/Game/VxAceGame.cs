@@ -1,4 +1,4 @@
-using RpgCiaBuilder.Core.Text;
+using RpgPug.Core.Text;
 using VxAce.Core.Archives;
 
 namespace VxAce.Core.Game;

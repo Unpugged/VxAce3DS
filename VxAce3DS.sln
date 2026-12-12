@@ -7,7 +7,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VxAce.Core", "src\VxAce.Core\VxAce.Core.csproj", "{A3EA878F-B6FE-4D7D-A0E2-3A5338499CB6}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RpgCiaBuilder.Core", "..\RpgCiaBuilder\src\RpgCiaBuilder.Core\RpgCiaBuilder.Core.csproj", "{ED4AFAFE-8735-4389-907A-C7E1BE60323A}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RpgPug.Core", "..\src\RpgPug.Core\RpgPug.Core.csproj", "{ED4AFAFE-8735-4389-907A-C7E1BE60323A}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VxAce.Cli", "src\VxAce.Cli\VxAce.Cli.csproj", "{7359F7F5-EB67-4418-81E4-0E23B504CF35}"
 EndProject

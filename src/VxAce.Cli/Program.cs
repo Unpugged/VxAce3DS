@@ -1,5 +1,5 @@
 using System.Text;
-using RpgCiaBuilder.Core.Build;
+using RpgPug.Core.Build;
 using VxAce.Core.Analysis;
 using VxAce.Core.Game;
 

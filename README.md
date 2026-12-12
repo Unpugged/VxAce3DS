@@ -4,11 +4,18 @@ Converts RPG Maker VX Ace games to New 3DS CIAs. It has two halves:
 
 | Part | Language | Status |
 |---|---|---|
-| **PC converter** (`src/`): reads the game, analyses it, and will repack it for the runtime | C# / .NET 9 | Reading and analysis work. Repacking isn't written yet. |
-| **3DS runtime** (`runtime/`): an RGSS3 reimplementation that runs the game's Ruby scripts | C / C++ (devkitPro) | Design only; see [runtime/README.md](runtime/README.md) |
+| **PC converter** (`src/`): reads a game and reports what the runtime needs for it | C# / .NET 9 | Works. RpgPug does the packaging. |
+| **3DS runtime** (`runtime/`): an RGSS3 reimplementation that runs the game's Ruby scripts | C / C++ (devkitPro) | First stable build: boots a real game to its main window on a New 3DS, but still slow. See [runtime/README.md](runtime/README.md) and [TEST_RESULTS.md](TEST_RESULTS.md) |
 
-The CIA packaging (icon, banner, title ID, save folder, makerom) will reuse `RpgCiaBuilder.Core` from
-`../RpgCiaBuilder`, which this project already references.
+[RpgPug](https://github.com/Unpugged/RpgPug) packages games with this runtime as CIAs (icon, banner, title ID, save
+folder, makerom), and includes this repo as a submodule. Clone RpgPug rather than this repo on its own: the analyzer
+references `RpgPug.Core` from the parent folder.
+
+```
+git clone --recurse-submodules https://github.com/Unpugged/RpgPug
+```
+
+The runtime builds without RpgPug; clone with `--recurse-submodules` to get mruby.
 
 ## Build
 
@@ -67,14 +74,3 @@ See [reports/your-four-games.md](reports/your-four-games.md). None has a blocker
 2. **BLACK SOULS II**: 2 more majors, a movie and 30k custom lines.
 3. **Princess & Conquest**: 800×608 screen and 43k custom lines.
 4. **LonaRPG**: about 1,250 `.rb` files loaded with `eval` at startup, plus threads, Fiddle and memory calls.
-
-## Next steps
-
-1. Install devkitPro (`3ds-dev`) and start the runtime skeleton: window, input, a sprite on screen, and mruby running
-   `p "hello"`. See the runtime design doc.
-2. Converter `pack` command:
-   - precompile every script section (and any loose `.rb`) to mruby bytecode with `mrbc`;
-   - convert `.rvdata2` Marshal data to a compact format the runtime loads quickly;
-   - re-encode oversized PNGs as tiled textures;
-   - downmix and resample audio;
-   - hand the result to `RpgCiaBuilder.Core` to build the CIA.

@@ -1,5 +1,5 @@
 POSSIBLE ISSUES AND UPGRADES
-VxAce3DS (VX Ace -> New 3DS) and RpgCiaBuilder
+VxAce3DS (VX Ace -> New 3DS) and RpgPug (formerly RpgCiaBuilder)
 Started 2026-12-03. Add to this whenever something is deferred, guessed at, or found broken.
 
 ======================================================================
@@ -198,7 +198,7 @@ KNOWN ISSUES / RISKS (mruby runtime)
     show a blank bitmap and log.
 
 ======================================================================
-UNVERIFIED (RpgCiaBuilder, RPG Maker 2000/2003)
+UNVERIFIED (RpgPug, RPG Maker 2000/2003)
 ======================================================================
 
 [V1] The real makerom, bannertool and EasyRPG ELF were never run. All

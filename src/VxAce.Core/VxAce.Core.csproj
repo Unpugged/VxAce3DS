@@ -3,7 +3,7 @@
   <!--
     PC-side half of the VX Ace → 3DS converter: reads RGSS3A archives, Ruby Marshal data and
     scripts, and analyses how much of a game a 3DS runtime would have to support.
-    Reuses RpgCiaBuilder.Core for shared helpers (INI/text decoding, image headers, CIA packaging later).
+    Reuses RpgPug.Core (this repo is a submodule of RpgPug) for shared helpers (INI/text decoding, image headers, CIA packaging later).
   -->
   <PropertyGroup>
     <TargetFramework>net9.0-windows</TargetFramework>
@@ -13,7 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\RpgCiaBuilder\src\RpgCiaBuilder.Core\RpgCiaBuilder.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\RpgPug.Core\RpgPug.Core.csproj" />
   </ItemGroup>
 
 </Project>

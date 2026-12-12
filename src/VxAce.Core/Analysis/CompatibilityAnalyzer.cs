@@ -1,5 +1,5 @@
 using System.Text.RegularExpressions;
-using RpgCiaBuilder.Core.Imaging;
+using RpgPug.Core.Imaging;
 using VxAce.Core.Game;
 
 namespace VxAce.Core.Analysis;

@@ -1,5 +1,5 @@
 /*
- * Movie: frames of a VXM file, the format RpgCiaBuilder converts a game's .ogv movies into
+ * Movie: frames of a VXM file, the format RpgPug converts a game's .ogv movies into
  * (the 3DS has no Theora decoder). The movie's sound is a separate .ogg that Audio streams.
  *
  * VXM layout, little-endian:

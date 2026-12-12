@@ -1,0 +1,4 @@
+[submodule "runtime/third_party/mruby"]
+	path = runtime/third_party/mruby
+	url = https://github.com/mruby/mruby.git
+	ignore = dirty

@@ -3,7 +3,7 @@
 #include <stddef.h>
 
 /*
- * Where saves go. RpgCiaBuilder writes romfs:/rpgcia.ini with a SavePath= line
+ * Where saves go. RpgPug writes romfs:/rpgcia.ini with a SavePath= line
  * (the same manifest the RPG Maker 2000/2003 CIAs use); without one, saves go to
  * sdmc:/rpgcia/saves. The folder is created if missing.
  * Returns false if it couldn't be created.

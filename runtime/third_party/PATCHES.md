@@ -24,8 +24,8 @@ reporting to mruby.
 ## All local mruby changes as one patch: `mruby-local.patch`
 
 The `mruby/` submodule's working tree holds uncommitted changes. `mruby-local.patch` (made with `git diff` inside
-`mruby/`) has all of them, so they survive a fresh clone. To re-apply them, check out tag 4.1.0, then run this
-inside `mruby/`:
+`mruby/`) has all of them, so they survive a fresh clone. `build_mruby.cmd` applies it automatically to an unpatched checkout.
+To do it by hand, check out tag 4.1.0, then run this inside `mruby/`:
 
 ```sh
 git apply ../mruby-local.patch

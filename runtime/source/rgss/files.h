@@ -26,7 +26,7 @@ void rgss_set_game_root(const char* root);
  */
 /*
  * RomFS lookups are case-exact but RPG Maker games (written for Windows) often spell names in a
- * different case than the files. RpgCiaBuilder therefore stores every name under romfs: in ASCII
+ * different case than the files. RpgPug therefore stores every name under romfs: in ASCII
  * lowercase, and this lowercases a romfs: path in place to match. Other devices are left alone.
  */
 void rgss_path_fix_case(char* path);

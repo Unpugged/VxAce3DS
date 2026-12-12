@@ -4,14 +4,14 @@
 
 | Piece | State |
 |---|---|
-| Skeleton (`source/`) | Builds with devkitPro (`C:\Modding\3ds\devkitPro`). Runs in Azahar at 60 fps with mruby 4.1.0. Not yet tried on hardware. |
+| Skeleton (`source/`) | Builds with devkitPro (`C:\Modding\3ds\devkitPro`). Runs on a New 3DS with mruby 4.1.0: a real game (LonaRPG) boots to its main window, though input and background movement are still slow. See `../TEST_RESULTS.md`. |
 | mruby | Built: `mrbc.exe` (host) and `libmruby.a` (3DS, 36 gems). One local patch, see `third_party/PATCHES.md`. |
 | Input (`rgss/input.c`) | Done: RGSS3 keys, press/trigger/repeat timing, dir4/dir8. See the mapping below. |
 | Graphics (`rgss/graphics.c`, `sprite.c`, `bitmap.c`) | The game frame renders off-screen and is scaled onto the top screen, from a z-sorted draw list. Done: `Bitmap` (PNG/JPG/BMP, tiles over 512 px, CPU pixel ops), `Sprite`, `Viewport`, blend modes, color/flash, freeze/transition. The test scene runs at 60 fps. |
 | Data (`rgss/marshal.c`, `table.c`, `io.c`, `source/ruby/20_rpg.rb`) | `Marshal` load/dump (byte-identical to MRI on the test data), `Table`, `load_data`/`save_data`, `File`/`Dir`, `Zlib`, the `RPG` classes. |
 | mruby bindings (`rgss/ruby.c`, `source/ruby/*.rb`) | `Graphics`, `Input`, `msgbox`, `puts`/`print`/`p`, `Font`. The `.rb` files are compiled into the runtime with `mrbc` at build time. |
 | Not yet | Text (`draw_text`), `Window`, `Tilemap`, `Plane`, audio (a silent stub), Win32API, Thread. |
-| Save folder (`savepath.c`) | Reads `SavePath=` from `romfs:/rpgcia.ini` (RpgCiaBuilder's manifest). Defaults to `sdmc:/rpgcia/saves`. |
+| Save folder (`savepath.c`) | Reads `SavePath=` from `romfs:/rpgcia.ini` (RpgPug's manifest). Defaults to `sdmc:/rpgcia/saves`. |
 
 ## Building
 
@@ -21,6 +21,9 @@ Studio's C++ tools:
 ```
 runtime\build_mruby.cmd
 ```
+
+mruby is a git submodule (`git submodule update --init --recursive`). The script applies our local changes
+(`third_party\mruby-local.patch`) to it the first time it runs.
 
 This produces:
 
@@ -32,8 +35,11 @@ The gem list is in `mruby_config\3ds.rb`.
 **2. The runtime:**
 
 ```
-C:\Modding\3ds\devkitPro\msys2\usr\bin\bash.exe -l /c/Users/19196/Desktop/Experiment/VxAce3DS/runtime/build.sh
+C:\Modding\3ds\devkitPro\msys2\usr\bin\bash.exe -l "/c/path/to/RpgPug/VxAce3DS/runtime/build.sh"
 ```
+
+Both scripts expect devkitPro in `C:\Modding\3ds\devkitPro`. If yours is elsewhere, set `DEVKITPRO_WIN` for
+`build_mruby.cmd` and edit `DEVKITPRO` at the top of `build.sh`.
 
 `build.sh` passes its arguments to `make` (for example, `clean`).
 
@@ -137,7 +143,7 @@ skips movies (`play_movie` returns at once). The converter can later re-encode t
 
 ### Saves
 
-Saves go to the folder from `romfs:/rpgcia.ini` (`SavePath=`), written by RpgCiaBuilder. That gives the same
+Saves go to the folder from `romfs:/rpgcia.ini` (`SavePath=`), written by RpgPug. That gives the same
 custom save location as the RPG Maker 2000/2003 CIAs. `Save##.rvdata2` files are standard Marshal, so PC saves
 copy across unchanged.
 

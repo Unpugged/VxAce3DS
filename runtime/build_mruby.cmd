@@ -13,6 +13,17 @@ if not exist "%RUBYBIN%\ruby.exe" (
   exit /b 1
 )
 
+rem A fresh submodule checkout is stock mruby: apply our local changes once.
+findstr /c:"VxAce3DS patch" "%HERE%third_party\mruby\lib\mruby\build\command.rb" >nul 2>&1
+if errorlevel 1 (
+  if not exist "%HERE%third_party\mruby\Rakefile" (
+    echo mruby is missing. Run: git submodule update --init --recursive
+    exit /b 1
+  )
+  echo Applying mruby-local.patch
+  git -C "%HERE%third_party\mruby" apply --ignore-whitespace ../mruby-local.patch || exit /b 1
+)
+
 rem Ask vswhere where Visual Studio is. (Not via for /f: "(x86)" breaks its parsing.)
 set "VSINSTALL="
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
