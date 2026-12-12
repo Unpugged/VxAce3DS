@@ -49,6 +49,9 @@ What it changes, besides the `command.rb` fix above:
   as in CRuby (`def self.initialize`).
 - `src/kernel.c`: a bare `raise` re-raises `$!`, as in CRuby, rather than raising a blank RuntimeError.
 - `src/load.c`: each place that rejects an irep record logs why (`LOADFAIL`) to stderr.
+- `src/symbol.c`: the symbol hash table grows with the number of symbols and stores full links. Upstream has 256 fixed
+  buckets and 8-bit links, and scans the whole table when a link doesn't fit, so every name lookup slowed down as a
+  game created symbols (45x at 40,000 symbols on PC). Worth reporting to mruby.
 - `src/vm.c`: the load profiler's hook (see below).
 
 ### `src/vm.c`: load profiler hook
