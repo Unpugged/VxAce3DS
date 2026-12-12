@@ -40,6 +40,9 @@ What it changes, besides the `command.rb` fix above:
   `mrb_compat_set_clock`). Compile failures are always logged, because eval reduces them to a bare "codegen error".
 - `mrbgems/mruby-eval/src/eval.c`: `binding_eval_prepare` returns its parse when the code defines no new
   top-level variables, and `create_proc_from_string` reuses it, so most evals compile once rather than twice.
+  Plain `eval(string)` also keeps its compiled irep in memory (up to 512 entries, sources up to 4 KB), because the
+  SD card cache costs about 250 ms per lookup on hardware. The key includes the calling scope's irep and class, since
+  the VM's constant cache is keyed by irep address. `mrb_eval_cache_stats` counts hits and misses.
 - `mrbgems/mruby-pack/src/pack.c`: with `MRB_USE_BIGINT`, unpacking 32-bit unsigned and 64-bit values returns a
   Bignum, as Ruby 1.9 does, rather than raising.
 - `src/class.c`: `initialize`, `initialize_copy` and `respond_to_missing?` defined on a singleton class stay public,

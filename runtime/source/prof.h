@@ -18,6 +18,9 @@ typedef enum
 void prof_init(void);
 void prof_exit(void);
 
+/* The load screen is over: sample any frame over 40 ms from now on, not just long stalls. */
+void prof_loading_done(void);
+
 /* Call once per Graphics.update, when the frame is done. */
 void prof_frame(void);
 

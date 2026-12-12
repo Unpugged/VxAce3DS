@@ -407,6 +407,10 @@ static void begin_frame(void)
 	current_blend = -1;
 }
 
+#ifdef HAVE_MRUBY
+void mrb_eval_cache_stats(unsigned* hits, unsigned* misses);   /* mruby-eval (patched) */
+#endif
+
 /* Frame timing, logged every 300 frames: time in game code (between updates), building the
  * scene, and waiting in FrameBegin/FrameEnd (vsync plus GPU). */
 static u64 t_last_end, t_script, t_build, t_wait, t_log;
@@ -419,8 +423,17 @@ static void timing_log(void)
 	if (++t_frames < 300 && now - t_log < 5ull * SYSCLOCK_ARM11) return;
 	t_log = now;
 	double ms = 1000.0 / SYSCLOCK_ARM11 / t_frames;
-	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (C3D cpu %.1f gpu %.1f)\n", t_frames,
-	           t_script * ms, t_build * ms, t_wait * ms, C3D_GetProcessingTime(), C3D_GetDrawingTime());
+	/* Evals since the last line: from memory, and compiled or read from the SD card (slow). */
+	unsigned hits = 0, misses = 0;
+#ifdef HAVE_MRUBY
+	static unsigned last_hits, last_misses;
+	mrb_eval_cache_stats(&hits, &misses);
+	unsigned h = hits, m = misses;
+	hits -= last_hits; misses -= last_misses;
+	last_hits = h; last_misses = m;
+#endif
+	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (C3D cpu %.1f gpu %.1f)  evals %u mem %u slow\n", t_frames,
+	           t_script * ms, t_build * ms, t_wait * ms, C3D_GetProcessingTime(), C3D_GetDrawingTime(), hits, misses);
 	t_frames = 0;
 	t_script = t_build = t_wait = 0;
 }

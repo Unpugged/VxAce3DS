@@ -35,6 +35,7 @@ extern void (*mrb_vxace_prof_cb)(mrb_state* mrb);
 #define TICK_MS       (SYSCLOCK_ARM11 / 1000.0)
 #define SAMPLE_MS     250
 #define SLOW_MS       200     /* a frame this long counts toward a load period */
+#define SLOW_PLAY_MS  40      /* the same once the game runs, to profile low frame rates too */
 #define SLOW_CALL_MS  20      /* single C calls this long are listed */
 #define QUIET_FRAMES  120     /* fast frames in a row that end a load period */
 #define MIN_REPORT_MS 1000    /* shorter load periods aren't reported */
@@ -55,6 +56,7 @@ typedef struct
 } loc_t;
 
 static FILE* out;
+static int slow_ms = SLOW_MS;
 static Thread thread;
 static volatile bool running;
 static uint64_t t_start, t_last_frame, t_flag;
@@ -133,7 +135,7 @@ static void prof_sample(mrb_state* mrb)
 	mrb_vxace_prof_pending = 0;
 	if (!out) return;
 	double stalled = ms_since(t_last_frame);
-	if (stalled < SLOW_MS) return;
+	if (stalled < slow_ms) return;
 	double late = ms_since(t_flag);   /* long: the time went into C code before this call */
 
 	period_samples++;
@@ -234,8 +236,8 @@ void prof_init(void)
 	if (!out) { log_printf("Warning: can't write %s (no profile)\n", PROF_PATH); return; }
 	static char buf[16 * 1024];
 	setvbuf(out, buf, _IOFBF, sizeof(buf));
-	fprintf(out, "VxAce3DS load profile. Samples every %d ms while a frame takes over %d ms;\n"
-		"each line: time since start, time since the last frame, innermost frame first.\n\n", SAMPLE_MS, SLOW_MS);
+	fprintf(out, "VxAce3DS load profile. Samples every %d ms while a frame takes over %d ms (%d ms after loading);\n"
+		"each line: time since start, time since the last frame, innermost frame first.\n\n", SAMPLE_MS, SLOW_MS, SLOW_PLAY_MS);
 #ifdef HAVE_MRUBY
 	mrb_vxace_prof_cb = prof_sample;
 #endif
@@ -245,6 +247,8 @@ void prof_init(void)
 	thread = threadCreate(sampler, NULL, 4 * 1024, prio > 0x18 ? prio - 1 : prio, -2, false);
 	if (!thread) log_printf("Warning: no profiler thread\n");
 }
+
+void prof_loading_done(void) { slow_ms = SLOW_PLAY_MS; }
 
 void prof_exit(void)
 {
@@ -270,7 +274,7 @@ void prof_frame(void)
 {
 	uint64_t now = svcGetSystemTick();
 	double ms = (now - t_last_frame) / TICK_MS;
-	if (ms >= SLOW_MS)
+	if (ms >= slow_ms)
 	{
 		if (!period_frames) period_start = t_last_frame - t_start;
 		period_frames++;
