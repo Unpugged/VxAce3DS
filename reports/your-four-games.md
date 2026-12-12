@@ -24,7 +24,7 @@
 
 ## BLACK SOULS
 
-`C:\Users\19196\Desktop\misc\Translate\New folder\Rpgmaker games\BLACK SOULS`
+`BLACK SOULS`
 
 **Verdict:** Possible, once the runtime supports the major items below
 
@@ -76,7 +76,7 @@
 
 ## BLACK SOULS II full ver.
 
-`C:\Users\19196\Desktop\misc\Translate\New folder\Rpgmaker games\BLACK SOULS II`
+`BLACK SOULS II`
 
 **Verdict:** Possible, once the runtime supports the major items below
 
@@ -131,7 +131,7 @@
 
 ## B.0.10.4.1
 
-`C:\Users\19196\Desktop\misc\Translate\New folder\Rpgmaker games\LonaRPG`
+`LonaRPG`
 
 **Verdict:** Possible, once the runtime supports the major items below
 
@@ -206,7 +206,7 @@
 
 ## Princess & Conquest
 
-`C:\Users\19196\Desktop\misc\Translate\New folder\Rpgmaker games\[Kimochi] PnC v1.05 - Copy`
+`[Kimochi] PnC v1.05 - Copy`
 
 **Verdict:** Possible, once the runtime supports the major items below
 
