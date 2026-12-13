@@ -1,3 +1,31 @@
+diff --git a/include/mruby.h b/include/mruby.h
+index 6c5f660..59bdc40 100644
+--- a/include/mruby.h
++++ b/include/mruby.h
+@@ -391,6 +391,9 @@ struct mrb_state {
+ 
+ #ifndef MRB_NO_METHOD_CACHE
+   struct mrb_cache_entry cache[MRB_METHOD_CACHE_SIZE];
++  /* VxAce3DS: method names that may be in `cache` (one bit per hashed name; never misses one).
++     Lets a method definition skip scanning a large cache for a name it can't hold. */
++  uint32_t cache_mids[64];
+ #endif
+ 
+ #ifndef MRB_NO_IV_CACHE
+diff --git a/include/mruby/internal.h b/include/mruby/internal.h
+index d61f580..2690ae5 100644
+--- a/include/mruby/internal.h
++++ b/include/mruby/internal.h
+@@ -718,7 +718,8 @@ mrb_shape_lookup(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
+   if (shape->count > MRB_SHAPE_CACHE_MIN_IVS) {
+     /* Per-state (shape,sym)->idx cache: the O(n) parent-chain walk becomes O(1)
+        on a hit. Shapes live until mrb_close, so the pointer is a stable key. */
+-    uintptr_t h = (((uintptr_t)shape >> 4) ^ ((uintptr_t)sym * 2654435761u)) & (MRB_IV_CACHE_SIZE - 1);
++    /* VxAce3DS: multiply last and keep the high bits, so a large cache gets evenly used. */
++    uint32_t h = ((((uint32_t)((uintptr_t)shape >> 3) * 31u) ^ (uint32_t)sym) * 2654435761u >> 12) & (MRB_IV_CACHE_SIZE - 1);
+     struct mrb_iv_cache_entry *e = &mrb->iv_cache[h];
+     if (e->shape == shape && e->sym == sym) {
+       return e->idx;
 diff --git a/lib/mruby/build/command.rb b/lib/mruby/build/command.rb
 index 437fe1a..5cf1388 100644
 --- a/lib/mruby/build/command.rb
@@ -738,7 +766,7 @@ index 3befe42..d4f66a3 100644
        mrb_raisef(mrb, E_RANGE_ERROR, "cannot unpack to Integer: %s", msg);
      }
 diff --git a/src/class.c b/src/class.c
-index 38554ad..d933bed 100644
+index 38554ad..fe5a8c6 100644
 --- a/src/class.c
 +++ b/src/class.c
 @@ -1067,9 +1067,11 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
@@ -756,6 +784,51 @@ index 38554ad..d933bed 100644
      MRB_SET_VISIBILITY_FLAGS(flags, MRB_METHOD_PRIVATE_FL);
    }
    else if ((flags & MT_VMASK) == MT_VDEFAULT) {
+@@ -2828,6 +2830,7 @@ mrb_method_cache_clear(mrb_state *mrb)
+   for (int i=0; i<MRB_METHOD_CACHE_SIZE; i++) {
+     mrb->cache[i] = ce_zero;
+   }
++  memset(mrb->cache_mids, 0, sizeof(mrb->cache_mids));
+ }
+ 
+ /* clear method cache for a class */
+@@ -2841,11 +2844,18 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
+   }
+ }
+ 
++/* VxAce3DS: position of a method name in mrb->cache_mids */
++#define mc_mid_hash(id) ((uint32_t)(id) * 2654435761u >> 21)
++#define mc_mid_word(id) (mc_mid_hash(id) >> 5)
++#define mc_mid_bit(id)  (1u << (mc_mid_hash(id) & 31))
++
+ static void
+ mc_clear_by_id(mrb_state *mrb, mrb_sym id)
+ {
+   struct mrb_cache_entry *mc = mrb->cache;
+ 
++  if (!(mrb->cache_mids[mc_mid_word(id)] & mc_mid_bit(id))) return;
++
+   for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
+     if (mc->mid == id) mc->c = NULL;
+   }
+@@ -2974,7 +2984,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
+   mrb_method_t m;
+ #ifndef MRB_NO_METHOD_CACHE
+   struct RClass *oc = c;
+-  int h = mrb_int_hash_func(mrb, ((intptr_t)oc >> 4) ^ mid) & (MRB_METHOD_CACHE_SIZE/2-1);
++  /* VxAce3DS: multiply last and keep the high bits, so a large cache gets evenly used. */
++  uint32_t h = ((((uint32_t)((uintptr_t)oc >> 3) * 31u) ^ (uint32_t)mid) * 2654435761u >> 12) & (MRB_METHOD_CACHE_SIZE/2-1);
+   struct mrb_cache_entry *mc = &mrb->cache[h * 2];
+ 
+   /* check way 0 */
+@@ -3008,6 +3019,7 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
+         mc->c0 = c;
+         mc->mid = mid;
+         mc->m = m;
++        mrb->cache_mids[mc_mid_word(mid)] |= mc_mid_bit(mid);
+ #endif
+         return m;
+       }
 diff --git a/src/kernel.c b/src/kernel.c
 index cadd3a3..49e1d77 100644
 --- a/src/kernel.c

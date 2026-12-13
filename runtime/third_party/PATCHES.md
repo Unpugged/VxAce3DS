@@ -52,6 +52,10 @@ What it changes, besides the `command.rb` fix above:
 - `src/symbol.c`: the symbol hash table grows with the number of symbols and stores full links. Upstream has 256 fixed
   buckets and 8-bit links, and scans the whole table when a link doesn't fit, so every name lookup slowed down as a
   game created symbols (45x at 40,000 symbols on PC). Worth reporting to mruby.
+- `src/class.c`, `include/mruby.h`, `include/mruby/internal.h`: make large lookup caches usable. The method and
+  instance-variable caches hash with the high bits of a product, so 4096 entries fill evenly, and `cache_mids` (a small
+  bit set of cached method names) lets `def` skip scanning the cache for a name it can't hold. The sizes are set in
+  `mruby_config/3ds.rb` and repeated in the Makefile's `MRUBY_DEFINES`; they change `mrb_state`, so both must match.
 - `src/vm.c`: the load profiler's hook (see below).
 
 ### `src/vm.c`: load profiler hook
