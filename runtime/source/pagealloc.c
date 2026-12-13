@@ -30,6 +30,7 @@ void __real_free(void* p);
 static u32 area_begin, area_pages;
 static uint32_t used_map[MAX_PAGES / 32];   /* one bit per page of address space */
 static size_t mapped_bytes, peak_bytes;
+static int live_small;   /* bytes in heap (not page) blocks; strdup and friends skip the wrappers, so it drifts a little */
 static LightLock lock;
 static bool ready;
 
@@ -139,6 +140,20 @@ static bool big_resize(void* p, size_t size)
 
 static size_t usable(void* p) { return header_of(p)[0] * PAGE - HEADER; }
 
+/* Keeps live_small up to date around the real allocator. Any thread may be here. */
+static void* count_in(void* p)
+{
+	if (p) __atomic_fetch_add(&live_small, (int)malloc_usable_size(p), __ATOMIC_RELAXED);
+	return p;
+}
+static void count_out(void* p) { __atomic_fetch_sub(&live_small, (int)malloc_usable_size(p), __ATOMIC_RELAXED); }
+
+static void small_free(void* p)
+{
+	count_out(p);
+	__real_free(p);
+}
+
 void* __wrap_malloc(size_t size)
 {
 	if (size >= BIG_MIN)
@@ -146,7 +161,7 @@ void* __wrap_malloc(size_t size)
 		void* p = big_alloc(size);
 		if (p) return p;
 	}
-	return __real_malloc(size);
+	return count_in(__real_malloc(size));
 }
 
 void* __wrap_calloc(size_t n, size_t size)
@@ -158,14 +173,14 @@ void* __wrap_calloc(size_t n, size_t size)
 		void* p = big_alloc(bytes);
 		if (p) { memset(p, 0, bytes); return p; }
 	}
-	return __real_calloc(n, size);
+	return count_in(__real_calloc(n, size));
 }
 
 void __wrap_free(void* p)
 {
 	if (!p) return;
 	if (in_area(p)) big_free(p);
-	else __real_free(p);
+	else small_free(p);
 }
 
 void* __wrap_realloc(void* p, size_t size)
@@ -190,12 +205,20 @@ void* __wrap_realloc(void* p, size_t size)
 		{
 			size_t keep = malloc_usable_size(p);
 			memcpy(r, p, keep < size ? keep : size);
-			__real_free(p);
+			small_free(p);
 			return r;
 		}
 	}
-	return __real_realloc(p, size);
+	int before = (int)malloc_usable_size(p);
+	void* r = __real_realloc(p, size);
+	if (r) __atomic_fetch_add(&live_small, (int)malloc_usable_size(r) - before, __ATOMIC_RELAXED);
+	return r;
 }
 
 size_t pagealloc_mapped(void) { return mapped_bytes; }
 size_t pagealloc_peak(void) { return peak_bytes; }
+size_t pagealloc_live(void)
+{
+	int small = __atomic_load_n(&live_small, __ATOMIC_RELAXED);
+	return mapped_bytes + (small > 0 ? (size_t)small : 0);
+}

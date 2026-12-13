@@ -56,6 +56,13 @@ What it changes, besides the `command.rb` fix above:
   instance-variable caches hash with the high bits of a product, so 4096 entries fill evenly, and `cache_mids` (a small
   bit set of cached method names) lets `def` skip scanning the cache for a name it can't hold. The sizes are set in
   `mruby_config/3ds.rb` and repeated in the Makefile's `MRUBY_DEFINES`; they change `mrb_state`, so both must match.
+- `src/gc.c`: collections without long stops. When free object slots run out, upstream runs a full collection first,
+  which on a game's ~360,000 objects stops everything for ~0.4 s on a New 3DS, every ~2.3 s. Now a minor collection
+  runs instead (`gc_refill`), and a major one is spread over later allocations (`MAJOR_GC_STEP`, `MAJOR_GC_PACE`)
+  instead of ending in a full one past 10,000 objects (`MAJOR_GC_TOOMANY`). Because minor collections never free dead
+  objects that survived once, and a few of those can own megabytes, a major one also starts when total allocated bytes
+  (`mrb_vxace_live_bytes`, set by the runtime) grow by 8 MB. A failed allocation in mid-sweep now also tries a full
+  collection before giving up.
 - `src/vm.c`: the load profiler's hook (see below).
 
 ### `src/vm.c`: load profiler hook

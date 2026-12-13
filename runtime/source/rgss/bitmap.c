@@ -376,6 +376,11 @@ void* mrb_basic_alloc_func(void* p, size_t size)
 	void* r = realloc(p, size);
 	if (!r && bitmap_reclaim(size)) r = realloc(p, size);
 	if (!r && bitmap_reclaim(0)) r = realloc(p, size);
+	if (!r)   /* mruby collects garbage and tries again, so one line isn't fatal by itself */
+	{
+		static int logged;
+		if (logged++ < 20) log_printf("Allocation of %u bytes failed: %s\n", (unsigned)size, bitmap_mem_report());
+	}
 	return r;
 }
 

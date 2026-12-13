@@ -253,6 +253,16 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 	}
 	errno = 0;
 	long pos = ftell(f->fp);
+	if (pos < 0)
+	{
+		/* Seen once in Azahar on a file that had just been opened (cause unknown). Log the
+		 * stream's state, and read from the start, which is where nearly every read begins. */
+		log_printf("File#read: bad position %ld errno %d: flags %x r %d w %d fd %d offset %ld, seek gives %ld\n", pos, errno,
+			(unsigned)f->fp->_flags, (int)f->fp->_r, (int)f->fp->_w, fileno(f->fp), (long)f->fp->_offset,
+			(long)lseek(fileno(f->fp), 0, SEEK_CUR));
+		clearerr(f->fp);
+		if (fseek(f->fp, 0, SEEK_SET) == 0) pos = 0;
+	}
 	int e1 = fseek(f->fp, 0, SEEK_END);
 	long end = ftell(f->fp);
 	int e2 = fseek(f->fp, pos, SEEK_SET);

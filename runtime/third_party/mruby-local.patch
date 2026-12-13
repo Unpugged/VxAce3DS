@@ -829,6 +829,172 @@ index 38554ad..fe5a8c6 100644
  #endif
          return m;
        }
+diff --git a/src/gc.c b/src/gc.c
+index 1fe579f..ac5de32 100644
+--- a/src/gc.c
++++ b/src/gc.c
+@@ -312,11 +312,14 @@ mrb_realloc_simple(mrb_state *mrb, void *p,  size_t len)
+          Also matters when GC steps are driven off the allocation path
+          (auto_step off) and the heap can be parked in SWEEP for a while. */
+       incremental_gc_finish(mrb, &mrb->gc);
++      p2 = mrb_basic_alloc_func(p, len);
+     }
+-    else {
++    /* VxAce3DS: if finishing the sweep freed too little, the cycle is over, so
++       a full collection is safe after all. */
++    if (!p2) {
+       mrb_full_gc(mrb);
++      p2 = mrb_basic_alloc_func(p, len);
+     }
+-    p2 = mrb_basic_alloc_func(p, len);
+   }
+ 
+   if (p2 && len > 0) {
+@@ -532,7 +535,40 @@ mrb_gc_add_region(mrb_state *mrb, void *start, size_t size)
+ #define DEFAULT_GC_STEP_RATIO 200
+ 
+ #define MAJOR_GC_INC_RATIO 120
+-#define MAJOR_GC_TOOMANY 10000
++
++/* Work done per new page while a major collection is under way (see
++   gc_refill): 32 pages' worth, so the collection ends after growing the heap
++   by a few percent. */
++#define MAJOR_GC_REFILL_WORK (32*MRB_HEAP_PAGE_SIZE)
++
++/* Pace of a major collection between refills: MAJOR_GC_STEP units of work every
++   MAJOR_GC_STEP/MAJOR_GC_PACE allocations. */
++#define MAJOR_GC_STEP (8*GC_STEP_SIZE)
++#define MAJOR_GC_PACE 32
++
++/* A few dead objects can hold megabytes (map data, images), and once they have
++   survived a minor collection only a major one frees them. The host can say how
++   many bytes are allocated in total; growth of MAJOR_GC_BYTES since the last
++   major collection starts the next one, however few objects there are. */
++#ifndef MAJOR_GC_BYTES
++# define MAJOR_GC_BYTES (8*1024*1024)
++#endif
++size_t (*mrb_vxace_live_bytes)(void);
++static size_t major_gc_bytes_limit = MAJOR_GC_BYTES;
++
++static void
++major_gc_done(mrb_gc *gc)
++{
++  gc->oldgen_threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
++  if (mrb_vxace_live_bytes) major_gc_bytes_limit = mrb_vxace_live_bytes() + MAJOR_GC_BYTES;
++}
++
++static mrb_bool
++major_gc_due(mrb_gc *gc)
++{
++  return gc->live > gc->oldgen_threshold ||
++         (mrb_vxace_live_bytes && mrb_vxace_live_bytes() > major_gc_bytes_limit);
++}
+ 
+ /* Bytes of malloc growth that schedule a collection, the byte counterpart of
+    the object count that gc_debt schedules on. A collection is worth running
+@@ -746,6 +782,31 @@ mrb_gc_unregister(mrb_state *mrb, mrb_value obj)
+   }
+ }
+ 
++/* Free slots ran out in generational mode. Upstream answers with a full
++   collection, which on a game-sized heap stops everything for hundreds of
++   milliseconds and, by running first every time, keeps minor collections from
++   ever happening. Run a minor one instead: it only visits objects created
++   since the last. Then leave at least 1/32 of the heap free, so the next one
++   isn't due a handful of allocations later. Old garbage is the major
++   collection's job; while one is under way, advance it and grow by a page. */
++static void
++gc_refill(mrb_state *mrb, mrb_gc *gc, size_t capacity)
++{
++  if (is_minor_gc(gc)) {
++    incremental_gc_run(mrb, gc);
++    size_t spare = capacity > gc->live ? capacity - gc->live : 0;
++    for (size_t want = capacity/32; spare < want; spare += MRB_HEAP_PAGE_SIZE) {
++      add_heap(mrb, gc);
++    }
++  }
++  else {
++    size_t work = 0;
++    while (is_major_gc(gc) && gc->free_heaps == NULL && work < MAJOR_GC_REFILL_WORK) {
++      work += incremental_gc_run(mrb, gc);
++    }
++  }
++}
++
+ /* Core allocation without type validation.
+    Used internally by mrb_proc_new, mrb_env_new, etc. */
+ struct RBasic*
+@@ -814,7 +875,10 @@ mrb_obj_alloc_core(mrb_state *mrb, enum mrb_vtype ttype, struct RClass *cls)
+       for (mrb_heap_page *page = gc->heaps; page; page = page->next) {
+         capacity += MRB_HEAP_PAGE_SIZE;
+       }
+-      if (gc->live_after_mark + MRB_HEAP_PAGE_SIZE/2 < capacity) {
++      if (is_generational(gc) && !gc->disabled && !gc->iterating) {
++        gc_refill(mrb, gc, capacity);
++      }
++      else if (gc->live_after_mark + MRB_HEAP_PAGE_SIZE/2 < capacity) {
+         mrb_full_gc(mrb);
+       }
+     }
+@@ -1765,6 +1829,12 @@ incremental_gc_step(mrb_state *mrb, mrb_gc *gc)
+   if (gc->step_limit > 0 && limit > gc->step_limit) {
+     limit = gc->step_limit;
+   }
++  if (is_major_gc(gc)) {
++    if (limit < MAJOR_GC_STEP) limit = MAJOR_GC_STEP;
++    result = gc_drive(mrb, gc, limit, FALSE);
++    gc->gc_debt -= (mrb_int)(result/MAJOR_GC_PACE);
++    return result;
++  }
+   result = gc_drive(mrb, gc, limit, FALSE);
+   gc->gc_debt -= (mrb_int)result;
+   return result;
+@@ -1827,21 +1897,16 @@ incremental_gc_run(mrb_state *mrb, mrb_gc *gc)
+     }
+ 
+     if (is_major_gc(gc)) {
+-      size_t threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
+-
++      /* Upstream runs a blocking full GC here once the threshold passes 10000
++         objects. A game keeps several hundred thousand, so that undid the
++         whole point of the incremental cycle that just finished. */
+       gc->full = FALSE;
+-      if (threshold < MAJOR_GC_TOOMANY) {
+-        gc->oldgen_threshold = threshold;
+-      }
+-      else {
+-        /* too many objects allocated during incremental GC, */
+-        /* instead of increasing threshold, invoke full GC. */
+-        mrb_full_gc(mrb);
+-      }
++      major_gc_done(gc);
+     }
+-    else if (is_minor_gc(gc) && gc->live > gc->oldgen_threshold) {
++    else if (is_minor_gc(gc) && major_gc_due(gc)) {
+       clear_all_old(mrb, gc);
+       gc->full = TRUE;
++      gc->gc_debt = 0;     /* start on it now; see incremental_gc_step */
+     }
+   }
+ 
+@@ -1913,7 +1978,7 @@ mrb_full_gc(mrb_state *mrb)
+   }
+ 
+   if (is_generational(gc)) {
+-    gc->oldgen_threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
++    major_gc_done(gc);
+     gc->full = FALSE;
+   }
+ 
+@@ -2214,7 +2279,7 @@ change_gen_gc_mode(mrb_state *mrb, mrb_gc *gc, mrb_bool enable)
+   }
+   else if (!is_generational(gc) && enable) {
+     incremental_gc_finish(mrb, gc);
+-    gc->oldgen_threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
++    major_gc_done(gc);
+     gc->full = FALSE;
+   }
+   gc->generational = enable;
 diff --git a/src/kernel.c b/src/kernel.c
 index cadd3a3..49e1d77 100644
 --- a/src/kernel.c
