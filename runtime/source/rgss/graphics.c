@@ -400,9 +400,14 @@ static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
 	draw_notice();
 }
 
+/* At most one frame per screen refresh, but a late frame doesn't wait for the next refresh on top:
+ * C3D_FRAME_SYNCDRAW always does, which cost a slow game up to 16 ms a frame. The finished image
+ * still only replaces the old one at a refresh. */
 static void begin_frame(void)
 {
-	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	static u32 last_refresh;
+	C3D_FrameBegin(C3D_FrameCounter(0) == last_refresh ? C3D_FRAME_SYNCDRAW : 0);
+	last_refresh = C3D_FrameCounter(0);
 	bitmap_free_pending();
 	current_blend = -1;
 }

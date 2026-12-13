@@ -7,8 +7,8 @@ Re-apply these when updating a library.
 ### `lib/mruby/build/command.rb`: Windows paths read as regex backreferences
 
 `Command::Mrbc#run` built mrbc's `-o` option with `String#sub(regex, string)`. In a replacement string, `\1` means
-"group 1". A Windows path such as `C:\Users\19196\...` therefore lost its `\1`, mrbc couldn't open
-`C:\Users9196\...`, and the build failed on the first gem. The fix uses the block form, which takes the
+"group 1". A Windows path such as `C:\Users\1name\...` therefore lost its `\1`, mrbc couldn't open
+`C:\Usersname\...`, and the build failed on the first gem. The fix uses the block form, which takes the
 replacement literally:
 
 ```ruby

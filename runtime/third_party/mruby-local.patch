@@ -27,7 +27,7 @@ index d61f580..2690ae5 100644
      if (e->shape == shape && e->sym == sym) {
        return e->idx;
 diff --git a/lib/mruby/build/command.rb b/lib/mruby/build/command.rb
-index 437fe1a..5cf1388 100644
+index 437fe1a..ba61d3a 100644
 --- a/lib/mruby/build/command.rb
 +++ b/lib/mruby/build/command.rb
 @@ -873,7 +873,8 @@ module MRuby
@@ -35,7 +35,7 @@ index 437fe1a..5cf1388 100644
        # leak into the captured stdout and corrupt the generated C file.
        tmpout = "#{out.path}.#{funcname}.mrbcout"
 -      opt = opt.sub(/\s-o-(?=\s|\z)/, %Q[ -o "#{filename tmpout}"])
-+      # VxAce3DS patch: block form, so a Windows path like C:\Users\19196 isn't read as backreference \1.
++      # VxAce3DS patch: block form, so a Windows path like C:\Users\1name isn't read as backreference \1.
 +      opt = opt.sub(/\s-o-(?=\s|\z)/) { %Q[ -o "#{filename tmpout}"] }
        # The names given here are the ones `mrbc` records for a backtrace, so
        # they are the names the sources have from the tree wherever the build
