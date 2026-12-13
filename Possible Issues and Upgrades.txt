@@ -234,6 +234,18 @@ Runtime load time (LonaRPG on Azahar, Dec 2026)
   update_src_rect and Game_Event#update. VxProf logging is still on.
 - No CIA output yet: packaging needs makerom, which hasn't been downloaded.
 
+In-game speed (Dec 13 2026, from fix1's hardware log and counters in Azahar)
+- Bytecode cache: turned off in fix2. Looking up and creating its files cost far more than compiling.
+- Garbage collection: ~0.4 s freeze every ~2.3 s on hardware. When the heap runs out of free slots,
+  mrb_obj_alloc_core runs mrb_full_gc over ~350,000 live objects. Prototype: run a minor collection
+  there first, then add pages until 1/32 of the heap is free. Azahar: 16 -> 3 ms per frame, usual
+  pauses 240 -> 14-30 ms, one full collection about every 40 s. Not merged yet.
+- Window.__sync_all (source/ruby/30_window.rb) runs for every window on every frame, in Ruby: ~8% of
+  the walking samples. Skip unchanged windows, or move it to C.
+- vm.c and gc.c are built with -O2; -O3 is untested.
+- The profiler only records samples taken over 40 ms into a frame, so work early in a frame is hidden.
+- Loading an existing save: the load screen shows ERROR / VERSION OUTDATED for every slot (headers not read).
+
 CIA packaging (2026-12-04)
 - tools/make_cia.sh builds vxace3ds.cia with makerom (C:\Modding\3ds\makerom). tools/run_cia.ps1 installs it in Azahar and boots it.
 - Verified: installs and runs LonaRPG from sdmc:/vxace3ds/lona; gets 124 MB on New 3DS (SystemModeExt).
