@@ -31,8 +31,6 @@ u32 __stacksize__ = 1024 * 1024;
 
 #ifdef HAVE_MRUBY
 /* Compiled Ruby is kept here so later launches skip compiling (mruby_compat.c). */
-#define BYTECODE_CACHE_PATH "sdmc:/rpgcia/vxace3ds/cache"
-void mrb_compat_set_cache_dir(const char* dir);
 void mrb_compat_set_clock(uint64_t (*ms_clock)(void));
 static uint64_t ms_clock(void) { return osGetTime(); }
 #endif
@@ -160,8 +158,9 @@ int main(int argc, char** argv)
 			log_printf("Game: %s\n", rgss_game_root);
 		}
 		mrb_compat_set_clock(ms_clock);
-		if (savepath_make_dirs(BYTECODE_CACHE_PATH)) mrb_compat_set_cache_dir(BYTECODE_CACHE_PATH);
-		else log_printf("Warning: couldn't create %s (scripts will be compiled every launch)\n", BYTECODE_CACHE_PATH);
+		/* Scripts are compiled on every launch, without mruby's bytecode cache on the SD card
+		 * (mrb_compat_set_cache_dir). On a real 3DS, compiling costs about 3 ms per KB of source,
+		 * but each cache file costs 0.3 s to 1.6 s to look up and create, more as the folder fills. */
 		worker_init(is_new);
 		loadscreen_start();
 		prof_init();

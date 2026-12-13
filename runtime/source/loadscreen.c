@@ -217,11 +217,9 @@ void loadscreen_frame(double script_ms)
 #ifdef HAVE_MRUBY
 	ruby_loading_done();
 	prof_loading_done();
-	unsigned hits = 0, misses = 0;
-	uint64_t compile_ms = 0, load_ms = 0;
-	mrb_compat_cache_stats(&hits, &misses, &compile_ms, &load_ms);
-	log_printf("Script cache: %u hits (%.1f s loading), %u compiled (%.1f s)\n",
-		hits, load_ms / 1000.0, misses, compile_ms / 1000.0);
+	uint64_t compile_ms = 0;
+	mrb_compat_cache_stats(NULL, NULL, &compile_ms, NULL);
+	log_printf("Compiling scripts took %.1f s\n", compile_ms / 1000.0);
 #endif
 
 	FILE* f = fopen(time_path, "w");
