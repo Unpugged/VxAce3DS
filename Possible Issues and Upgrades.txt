@@ -236,13 +236,17 @@ Runtime load time (LonaRPG on Azahar, Dec 2026)
 
 In-game speed (Dec 13 2026, from fix1's hardware log and counters in Azahar)
 - Bytecode cache: turned off in fix2. Looking up and creating its files cost far more than compiling.
-- Garbage collection: ~0.4 s freeze every ~2.3 s on hardware. When the heap runs out of free slots,
-  mrb_obj_alloc_core runs mrb_full_gc over ~350,000 live objects. Prototype: run a minor collection
-  there first, then add pages until 1/32 of the heap is free. Azahar: 16 -> 3 ms per frame, usual
-  pauses 240 -> 14-30 ms, one full collection about every 40 s. Not merged yet.
-- Window.__sync_all (source/ruby/30_window.rb) runs for every window on every frame, in Ruby: ~8% of
+- Garbage collection: done in fix4. What's left is the start of a major collection, which still
+  repaints the whole heap at once (clear_all_old), so one longer pause now and then.
+- Frame pacing (fix5), optimized evals (fix6) and native key polling (fix7): done.
+- Where the time goes with fix5, player able to move (native samples, Azahar): 52% in mrb_vm_exec,
+  10% in mrb_vm_find_method. Ideas: check the method cache inside the VM loop; skip the per-call svars
+  write in cipush (its address needs a division by 28); C versions of collect, any? and find_all.
+- Azahar counts instructions, not cache misses, so judge compiler flags like -O3 on hardware only.
+- Azahar sometimes loses half of an 8-byte store that straddles a page. It shows up as a file whose
+  position is garbage ("File#read: bad position" in the log). File#read reopens the file.
+- Window.__sync_all (source/ruby/30_window.rb) runs for every window on every frame, in Ruby: ~2% of
   the walking samples. Skip unchanged windows, or move it to C.
-- vm.c and gc.c are built with -O2; -O3 is untested.
 - The profiler only records samples taken over 40 ms into a frame, so work early in a frame is hidden.
 - Loading an existing save: the load screen shows ERROR / VERSION OUTDATED for every slot (headers not read).
 
