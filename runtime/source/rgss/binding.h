@@ -56,6 +56,7 @@ typedef struct { int dim, xsize, ysize, zsize; int16_t* data; } RgssTable;
 RgssTable* rgss_table_get(mrb_state* mrb, mrb_value v);
 void rgss_init_marshal(mrb_state* mrb);
 void rgss_init_json(mrb_state* mrb);
+void rgss_init_keyscript(mrb_state* mrb);
 void rgss_init_io(mrb_state* mrb);
 void rgss_init_bitmap(mrb_state* mrb);
 void rgss_init_sprite(mrb_state* mrb);   /* Sprite and Viewport */

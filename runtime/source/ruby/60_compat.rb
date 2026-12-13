@@ -170,14 +170,19 @@ class Win32API
     8 => [0x22], 9 => [0x21], 10 => [0x41], 11 => [0x10, 0xA0],
     14 => [0x53], 15 => [0x44]
   }
-  @@vk_down = Array.new(256, false)
+  # One byte per virtual key, 0x80 while it's held, as GetKeyboardState reports them. Rebuilt only
+  # when the buttons change.
+  @@vk_bits = 0
+  @@vk_state = 0.chr * 256
   def self.__keys(scan = false)
     bits = Input.__hw_keys(scan)
-    st = Array.new(256, false)
-    PAD_VK.each { |bit, vks| vks.each { |vk| st[vk] = true } if (bits >> bit) & 1 == 1 }
-    @@vk_down = st
+    return @@vk_state if bits == @@vk_bits
+    st = 0.chr * 256
+    PAD_VK.each { |bit, vks| vks.each { |vk| st.setbyte(vk, 0x80) } if (bits >> bit) & 1 == 1 }
+    @@vk_bits = bits
+    @@vk_state = st
   end
-  def self.vk_down?(vk) = @@vk_down[vk & 0xff]
+  def self.vk_down?(vk) = @@vk_state.getbyte(vk & 0xff) != 0
   def initialize(dll, func, *_)
     @dll = dll.to_s.downcase.sub(/\.dll\z/, '')
     @func = func.to_s.sub(/[AW]\z/, '')
@@ -209,11 +214,9 @@ class Win32API
       1
     when 'GetKeyboardState'
       # (buf): 256 bytes, 0x80 per held key. Called once a frame by keyboard scripts.
-      Win32API.__keys(true)
+      state = Win32API.__keys(true)
       buf = a[0].is_a?(String) ? a[0] : DL.__buf(a[0].to_i)
-      if buf
-        256.times { |vk| buf.setbyte(vk, Win32API.vk_down?(vk) ? 0x80 : 0) if vk < buf.size }
-      end
+      VxAce3DS.__copy_bytes(buf, state) if buf
       1
     when 'GetAsyncKeyState', 'GetKeyState'
       Win32API.__keys(false) if @func == 'GetAsyncKeyState'
@@ -380,5 +383,49 @@ class Module
       library
     end
     __vxace_warn_once("FileGetter.read_EventLib: using the hash-based duplicate check")
+  end
+end
+
+# The "Full Input Module" keyboard script many games ship (LonaRPG's HIME_AllKey is one) updates
+# 256 keys in a Ruby loop every frame. Same result from C (source/rgss/keyscript.c), used only if the
+# game's method compiles to the same code as this copy of it.
+module VxAce3DS
+  module KnownScripts
+    def self.full_input_update
+      GetKeyboardState.call(@state.to_i)
+      0.upto(255) do |key|
+        if @state[key] & DOWN_STATE_MASK == DOWN_STATE_MASK
+          @released[key] = false
+          @pressed[key]  = true if (@triggered[key] = !@pressed[key])
+          @repeated[key] < 17 ? @repeated[key] += 1 : @repeated[key] = 15
+        elsif !@released[key] and @pressed[key]
+          @triggered[key] = false
+          @pressed[key]   = false
+          @repeated[key]  = 0
+          @released[key]  = true
+        else
+          @released[key]  = false
+        end
+      end
+    end
+  end
+end
+
+class Module
+  alias_method :__vx_sma_eventlib, :singleton_method_added
+  def singleton_method_added(name)
+    __vx_sma_eventlib(name)
+    return unless name == :update && !@__vx_fast_keys && self.name == 'Input'
+    return unless VxAce3DS.__same_code(self, :update, VxAce3DS::KnownScripts, :full_input_update)
+    @__vx_fast_keys = true
+    singleton_class.send(:alias_method, :__vx_update_ruby, :update)
+    singleton_class.send(:define_method, :update) do
+      next __vx_update_ruby unless Input::DOWN_STATE_MASK == 0x80 && @state.is_a?(DL::CPtr)
+      addr = @state.to_i
+      Input::GetKeyboardState.call(addr)
+      next 0 if VxAce3DS.__key_edges(DL.__buf(addr), @triggered, @pressed, @released, @repeated)
+      __vx_update_ruby
+    end
+    __vxace_warn_once("Input.update: using the native key loop")
   end
 end
