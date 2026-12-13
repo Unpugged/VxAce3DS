@@ -43,6 +43,9 @@ What it changes, besides the `command.rb` fix above:
   Plain `eval(string)` also keeps its compiled irep in memory (up to 512 entries, sources up to 4 KB), because the
   SD card cache costs about 250 ms per lookup on hardware. The key includes the calling scope's irep and class, since
   the VM's constant cache is keyed by irep address. `mrb_eval_cache_stats` counts hits and misses.
+- `mrbgems/mruby-compiler/src/codegen.c`: code inside an `eval` is optimized, except at its own top level. Upstream turns
+  the optimizer off for everything an eval compiles, and RGSS games load all their scripts through eval, so every `+`, `<`,
+  `==` and `[]` in them was a full method call instead of one instruction.
 - `mrbgems/mruby-pack/src/pack.c`: with `MRB_USE_BIGINT`, unpacking 32-bit unsigned and 64-bit values returns a
   Bignum, as Ruby 1.9 does, rather than raising.
 - `src/class.c`: `initialize`, `initialize_copy` and `respond_to_missing?` defined on a singleton class stay public,

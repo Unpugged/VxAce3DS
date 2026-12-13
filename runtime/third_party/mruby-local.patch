@@ -40,6 +40,26 @@ index 437fe1a..ba61d3a 100644
        # The names given here are the ones `mrbc` records for a backtrace, so
        # they are the names the sources have from the tree wherever the build
        # compiles by those, and `mrbc` is run from the tree to read them. This
+diff --git a/mrbgems/mruby-compiler/src/codegen.c b/mrbgems/mruby-compiler/src/codegen.c
+index 14e0ebd..aac064e 100644
+--- a/mrbgems/mruby-compiler/src/codegen.c
++++ b/mrbgems/mruby-compiler/src/codegen.c
+@@ -618,10 +618,14 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
+   return s;
+ }
+ 
++/* VxAce3DS: eval asks for no_optimize so that variables at its own top level behave. RGSS games
++   load every script through eval, though, so their methods and blocks were compiled without the
++   operator and index instructions (OP_ADD, OP_LT, OP_GETIDX...) and ran several times slower.
++   Only the outermost scope stays plain now; nested ones are optimized like any other program. */
+ static mrc_bool
+ no_optimize(mrc_codegen_scope *s)
+ {
+-  if (s && s->c && s->c->no_optimize)
++  if (s && s->c && s->c->no_optimize && (!s->prev || !s->prev->prev))
+     return TRUE;
+   return FALSE;
+ }
 diff --git a/mrbgems/mruby-compiler/src/mruby_compat.c b/mrbgems/mruby-compiler/src/mruby_compat.c
 index 24746a4..b0b6946 100644
 --- a/mrbgems/mruby-compiler/src/mruby_compat.c

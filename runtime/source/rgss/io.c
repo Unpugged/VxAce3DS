@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/iosupport.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -255,13 +256,23 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 	long pos = ftell(f->fp);
 	if (pos < 0)
 	{
-		/* Seen once in Azahar on a file that had just been opened (cause unknown). Log the
-		 * stream's state, and read from the start, which is where nearly every read begins. */
-		log_printf("File#read: bad position %ld errno %d: flags %x r %d w %d fd %d offset %ld, seek gives %ld\n", pos, errno,
-			(unsigned)f->fp->_flags, (int)f->fp->_r, (int)f->fp->_w, fileno(f->fp), (long)f->fp->_offset,
-			(long)lseek(fileno(f->fp), 0, SEEK_CUR));
-		clearerr(f->fp);
-		if (fseek(f->fp, 0, SEEK_SET) == 0) pos = 0;
+		/* Seen in Azahar on files that had just been opened: libctru keeps a 64-bit position in a
+		 * 4-byte-aligned record, and when those 8 bytes straddled a page only half was stored.
+		 * Open the file again while this one still holds its record, so the new one lands elsewhere. */
+		__handle* h = __get_handle(fileno(f->fp));
+		mrb_value name = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@path"));
+		char real[800];
+		FILE* again = NULL;
+		log_printf("File#read: bad position %ld (errno %d, record %p) in %s; reopening\n", pos, errno, h ? h->fileStruct : NULL,
+			mrb_string_p(name) ? mrb_string_cstr(mrb, name) : "?");
+		if (!f->writable && mrb_string_p(name) && resolve_read(mrb_string_cstr(mrb, name), real, sizeof(real), false))
+			again = fopen(real, "rb");
+		if (again)
+		{
+			fclose(f->fp);
+			f->fp = again;
+			pos = ftell(again);
+		}
 	}
 	int e1 = fseek(f->fp, 0, SEEK_END);
 	long end = ftell(f->fp);
