@@ -1,10 +1,10 @@
 /*
  * Audio: RGSS3's BGM, BGS, ME and SE through the DSP (ndsp).
  *
- * Channels: 0 BGM, 1 BGS, 2 ME, 3..15 SE, 16 movie sound.
- * BGM, BGS, ME and movie sound are streamed: a thread decodes ahead into a ring of wave buffers.
- * SEs are decoded whole into a small cache in linear memory and played from there.
- * Ogg Vorbis (with RPG Maker's LOOPSTART / LOOPLENGTH tags) and PCM WAV are supported.
+ * Channels: 0 BGM, 1 BGS, 2 ME, 3..15 SE, 16 movie sound, 17..19 long SEs.
+ * BGM, BGS, ME, movie sound and SEs over 5 s are streamed: a thread decodes ahead into a ring of wave buffers.
+ * Other SEs are decoded whole into a small cache in linear memory and played from there.
+ * Ogg Vorbis (with RPG Maker's LOOPSTART / LOOPLENGTH tags), MP3 and PCM WAV are supported.
  */
 #ifdef HAVE_MRUBY
 
@@ -16,6 +16,7 @@
 #define STB_VORBIS_HEADER_ONLY
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
+#include "minimp3.h"
 
 #include "log.h"
 #include "rgss/graphics.h"
@@ -29,11 +30,13 @@
 #define CH_SE_FIRST 3
 #define CH_SE_COUNT 13
 #define CH_MOVIE 16
+#define CH_LONG_SE 17
+#define LONG_SES 3
 
 #define NBUF 4
 #define BUF_FRAMES 4096
 #define SE_CACHE_BYTES (2u * 1024 * 1024)
-#define SE_MAX_FRAMES 393216u   /* ~9 s at 44.1 kHz */
+#define SE_MAX_FRAMES 220500u   /* 5 s at 44.1 kHz; longer ones are streamed */
 
 static const char* const audio_exts[] = { ".ogg", ".wav", ".mp3", ".mid", ".midi", NULL };
 
@@ -42,8 +45,21 @@ static const char* const audio_exts[] = { ".ogg", ".wav", ".mp3", ".mid", ".midi
 
 typedef struct
 {
+	mp3dec_t dec;
+	long start, size;        /* where the sound starts in the file (after the tags), and its length from there */
+	double frame_bytes;      /* average size of an MP3 frame */
+	int frame_samples;
+	u8 in[16 * 1024];
+	int in_pos, in_len;
+	s16 pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+	int pcm_pos, pcm_len;    /* in sample pairs */
+} Mp3;
+
+typedef struct
+{
 	stb_vorbis* vb;      /* Ogg */
-	FILE* f;             /* WAV */
+	Mp3* mp3;            /* MP3, read from f */
+	FILE* f;             /* WAV, MP3 */
 	long data_off;
 	u32 data_frames;
 	int bits, channels, align;
@@ -57,6 +73,7 @@ static void dec_close(Decoder* d)
 {
 	if (d->vb) stb_vorbis_close(d->vb);   /* closes the file too */
 	if (d->f) fclose(d->f);
+	free(d->mp3);
 	memset(d, 0, sizeof(*d));
 }
 
@@ -102,6 +119,96 @@ static bool wav_open(Decoder* d, FILE* f)
 	}
 }
 
+/* Decodes the next MP3 frame into m->pcm. False at the end of the data. */
+static bool mp3_next(FILE* f, Mp3* m, mp3dec_frame_info_t* info)
+{
+	for (;;)
+	{
+		int left = m->in_len - m->in_pos;
+		if (left < 4 * 1024)
+		{
+			memmove(m->in, m->in + m->in_pos, (size_t)left);
+			left += (int)fread(m->in + left, 1, sizeof(m->in) - (size_t)left, f);
+			m->in_pos = 0;
+			m->in_len = left;
+		}
+		if (left < 16) return false;
+		int n = mp3dec_decode_frame(&m->dec, m->in + m->in_pos, left, m->pcm, info);
+		if (info->frame_bytes == 0) m->in_pos = m->in_len;   /* nothing that looks like a frame */
+		else m->in_pos += info->frame_bytes;
+		if (n <= 0) continue;
+		m->pcm_pos = 0;
+		m->pcm_len = n;
+		if (info->channels == 1)
+			for (int i = n - 1; i >= 0; i--) m->pcm[i * 2] = m->pcm[i * 2 + 1] = m->pcm[i];
+		return true;
+	}
+}
+
+static void mp3_rewind(Decoder* d, long offset)
+{
+	Mp3* m = d->mp3;
+	fseek(d->f, m->start + offset, SEEK_SET);
+	mp3dec_init(&m->dec);
+	m->in_pos = m->in_len = m->pcm_pos = m->pcm_len = 0;
+}
+
+/* Number of frames, when the first one is a "Xing" or "Info" frame that tells. */
+static u32 mp3_xing_frames(const u8* frame, int size)
+{
+	for (int i = 4; i + 12 <= size && i < 64; i++)
+		if ((!memcmp(frame + i, "Xing", 4) || !memcmp(frame + i, "Info", 4)) && (frame[i + 7] & 1))
+			return (u32)frame[i + 8] << 24 | frame[i + 9] << 16 | frame[i + 10] << 8 | frame[i + 11];
+	return 0;
+}
+
+static bool mp3_open(Decoder* d, FILE* f)
+{
+	u8 h[10];
+	Mp3* m = calloc(1, sizeof(Mp3));
+	if (!m || fread(h, 1, 10, f) != 10) { free(m); return false; }
+	d->f = f;
+	d->mp3 = m;
+	if (!memcmp(h, "ID3", 3))
+		m->start = 10 + ((h[6] & 127) << 21 | (h[7] & 127) << 14 | (h[8] & 127) << 7 | (h[9] & 127));
+	fseek(f, 0, SEEK_END);
+	m->size = ftell(f) - m->start;
+	mp3_rewind(d, 0);
+
+	mp3dec_frame_info_t info;
+	u32 frames = 0;
+	bool ok = mp3_next(f, m, &info);
+	if (ok)
+	{
+		int first = m->in_pos - info.frame_bytes + info.frame_offset;
+		frames = mp3_xing_frames(m->in + first, info.frame_bytes - info.frame_offset);
+		if (frames)   /* that frame is only information, not sound */
+		{
+			m->start += first + info.frame_bytes - info.frame_offset;
+			m->size -= first + info.frame_bytes - info.frame_offset;
+		}
+		d->rate = info.hz;
+		d->channels = info.channels;
+		m->frame_samples = m->pcm_len;
+		m->frame_bytes = frames ? (double)m->size / frames : info.bitrate_kbps * 125.0 * m->pcm_len / info.hz;
+		if (!frames && m->size < 256 * 1024)   /* short sounds are decoded whole, so count what's there */
+		{
+			frames = 1;
+			while (mp3_next(f, m, &info)) frames++;
+		}
+	}
+	if (!ok || m->frame_bytes < 1)
+	{
+		d->f = NULL;
+		d->mp3 = NULL;
+		free(m);
+		return false;
+	}
+	d->total = frames * (u32)m->frame_samples;   /* 0: unknown, so it plays until the data ends */
+	mp3_rewind(d, 0);
+	return true;
+}
+
 static u32 parse_u32(const char* s)
 {
 	return (u32)strtoul(s, NULL, 10);
@@ -129,10 +236,26 @@ static void ogg_loop_tags(Decoder* d)
 	}
 }
 
-/* Opens a file found by rgss_find_file. */
+static bool dec_open_new(Decoder* d, const char* path);
+
+/* Opens a file found by rgss_find_file. Games may ask for the same music every few frames, so a file that can't
+ * be read is only tried once. */
 static bool dec_open(Decoder* d, const char* path)
 {
+	static u32 bad[16];
+	static unsigned nbad;
+	u32 hash = 2166136261u;
+	for (const char* c = path; *c; c++) hash = (hash ^ (u8)*c) * 16777619u;
 	memset(d, 0, sizeof(*d));
+	for (unsigned i = 0; i < nbad && i < 16; i++)
+		if (bad[i] == hash) return false;
+	if (dec_open_new(d, path)) return true;
+	bad[nbad++ % 16] = hash;
+	return false;
+}
+
+static bool dec_open_new(Decoder* d, const char* path)
+{
 	FILE* f = fopen(path, "rb");
 	if (!f) return false;
 	setvbuf(f, NULL, _IOFBF, 32 * 1024);
@@ -170,10 +293,19 @@ static bool dec_open(Decoder* d, const char* path)
 		log_printf("Audio: %s is a WAV format that isn't supported (PCM 8/16-bit only)\n", path);
 		return false;
 	}
+	if (!memcmp(magic, "ID3", 3) || ((u8)magic[0] == 0xFF && ((u8)magic[1] & 0xE0) == 0xE0))
+	{
+		if (mp3_open(d, f))
+		{
+			d->loop_end = d->total;
+			return true;
+		}
+		fclose(f);
+		log_printf("Audio: %s isn't readable MP3\n", path);
+		return false;
+	}
 	fclose(f);
-	if (!strncasecmp(magic, "ID3", 3) || ((u8)magic[0] == 0xFF && ((u8)magic[1] & 0xE0) == 0xE0))
-		rgss_warn_once("Audio: MP3 isn't supported (convert to Ogg)");
-	else if (!memcmp(magic, "MThd", 4))
+	if (!memcmp(magic, "MThd", 4))
 		rgss_warn_once("Audio: MIDI isn't supported (convert to Ogg)");
 	else
 		log_printf("Audio: %s is in an unknown format\n", path);
@@ -186,6 +318,15 @@ static bool dec_seek(Decoder* d, u32 frame)
 	if (d->vb)
 	{
 		if (!stb_vorbis_seek(d->vb, frame)) return false;
+	}
+	else if (d->mp3)
+	{
+		/* To the frame, by its average size, then to the sample inside it. */
+		Mp3* m = d->mp3;
+		u32 n = frame / (u32)m->frame_samples;
+		mp3dec_frame_info_t info;
+		mp3_rewind(d, (long)(n * m->frame_bytes));
+		if (mp3_next(d->f, m, &info)) m->pcm_pos = frame % m->frame_samples < (u32)m->pcm_len ? (int)(frame % m->frame_samples) : 0;
 	}
 	else if (d->f)
 	{
@@ -206,6 +347,20 @@ static u32 dec_read(Decoder* d, s16* out, u32 n)
 			int r = stb_vorbis_get_samples_short_interleaved(d->vb, 2, out + got * 2, (int)(n - got) * 2);
 			if (r <= 0) break;
 			got += (u32)r;
+		}
+	}
+	else if (d->mp3)
+	{
+		Mp3* m = d->mp3;
+		mp3dec_frame_info_t info;
+		while (got < n)
+		{
+			if (m->pcm_pos >= m->pcm_len && !mp3_next(d->f, m, &info)) break;
+			u32 chunk = (u32)(m->pcm_len - m->pcm_pos);
+			if (chunk > n - got) chunk = n - got;
+			memcpy(out + got * 2, m->pcm + m->pcm_pos * 2, chunk * 4);
+			m->pcm_pos += (int)chunk;
+			got += chunk;
 		}
 	}
 	else if (d->f)
@@ -265,7 +420,7 @@ typedef struct
 	char name[256];
 } Stream;
 
-enum { S_BGM, S_BGS, S_ME, S_MOVIE, S_COUNT };
+enum { S_BGM, S_BGS, S_ME, S_MOVIE, S_SE, S_COUNT = S_SE + LONG_SES };
 
 static Stream g_streams[S_COUNT];
 static bool g_ok;
@@ -492,7 +647,8 @@ static bool se_evict_one(void)
 	return true;
 }
 
-static SeEntry* se_load(const char* name)
+/* Finds or loads an SE. A long one isn't loaded: its decoder is left open in d (and NULL returned). */
+static SeEntry* se_load(const char* name, Decoder* d)
 {
 	for (SeEntry* e = g_se_cache; e; e = e->next)
 		if (!strcmp(e->name, name)) return e;
@@ -503,14 +659,9 @@ static SeEntry* se_load(const char* name)
 		log_printf("Audio: SE %s not found\n", name);
 		return NULL;
 	}
-	Decoder d;
-	if (!dec_open(&d, path)) return NULL;
-	u32 frames = d.total ? d.total : SE_MAX_FRAMES;
-	if (frames > SE_MAX_FRAMES)
-	{
-		rgss_warn_once("Audio: an SE longer than ~9 s was cut short");
-		frames = SE_MAX_FRAMES;
-	}
+	if (!dec_open(d, path)) return NULL;
+	u32 frames = d->total;
+	if (frames == 0 || frames > SE_MAX_FRAMES) return NULL;
 	u32 bytes = frames * 4;
 	while (g_se_bytes + bytes > SE_CACHE_BYTES && se_evict_one()) {}
 	s16* data = linearAlloc(bytes);
@@ -518,18 +669,18 @@ static SeEntry* se_load(const char* name)
 	if (!data)
 	{
 		log_printf("Audio: no memory for SE %s\n", name);
-		dec_close(&d);
+		dec_close(d);
 		return NULL;
 	}
 	u32 got = 0;
 	while (got < frames)
 	{
-		u32 r = dec_read(&d, data + got * 2, frames - got);
+		u32 r = dec_read(d, data + got * 2, frames - got);
 		if (r == 0) break;
 		got += r;
 	}
-	int rate = d.rate;
-	dec_close(&d);
+	int rate = d->rate;
+	dec_close(d);
 	if (got == 0)
 	{
 		linearFree(data);
@@ -551,7 +702,23 @@ static SeEntry* se_load(const char* name)
 
 static void se_play(const char* name, float vol, float pitch)
 {
-	SeEntry* e = se_load(name);
+	Decoder d = { 0 };
+	SeEntry* e = se_load(name, &d);
+	if (!e && d.rate)
+	{
+		/* Long: on the free stream, or the one that has played the longest. */
+		static u64 started[LONG_SES];
+		LightLock_Lock(&g_lock);
+		int use = 0;
+		for (int i = LONG_SES - 1; i >= 0; i--)
+			if (!g_streams[S_SE + i].active) use = i;
+		if (g_streams[S_SE + use].active)
+			for (int i = 0; i < LONG_SES; i++)
+				if (started[i] < started[use]) use = i;
+		started[use] = osGetTime();
+		stream_start(&g_streams[S_SE + use], &d, name, vol, pitch, 0, false, false);
+		LightLock_Unlock(&g_lock);
+	}
 	if (!e) return;
 	u64 now = osGetTime();
 	e->last_use = now;
@@ -577,6 +744,9 @@ static void se_play(const char* name, float vol, float pitch)
 
 static void se_stop_all(void)
 {
+	LightLock_Lock(&g_lock);
+	for (int i = 0; i < LONG_SES; i++) stream_stop(&g_streams[S_SE + i]);
+	LightLock_Unlock(&g_lock);
 	for (int i = 0; i < CH_SE_COUNT; i++)
 	{
 		ndspChnWaveBufClear(CH_SE_FIRST + i);
@@ -802,7 +972,7 @@ static bool audio_start(void)
 		return false;
 	}
 	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-	static const int chans[S_COUNT] = { CH_BGM, CH_BGS, CH_ME, CH_MOVIE };
+	static const int chans[S_COUNT] = { CH_BGM, CH_BGS, CH_ME, CH_MOVIE, CH_LONG_SE, CH_LONG_SE + 1, CH_LONG_SE + 2 };
 	for (int i = 0; i < S_COUNT; i++)
 	{
 		Stream* s = &g_streams[i];

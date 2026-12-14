@@ -1504,7 +1504,8 @@ static int start_page_no_capturepattern(vorb *f)
    // we want to avid overflows, so this seems like a reasonable limit to enforce.
    // (we're not worried about someone actually decoding this much data, it's pretty much
    // only files containing funny values that can trigger this.)
-   if (loc >= ((uint64)1 << 50)) return error(f, VORBIS_invalid_granule_pos);
+   // (VxAce3DS: -1 is valid, it means that no packet ends on this page)
+   if (loc >= ((uint64)1 << 50) && loc != ~(uint64)0) return error(f, VORBIS_invalid_granule_pos);
    // stream serial number -- vorbis doesn't interleave, so discard
    get32(f);
    //if (f->serial != get32(f)) return error(f, VORBIS_incorrect_stream_serial_number);
