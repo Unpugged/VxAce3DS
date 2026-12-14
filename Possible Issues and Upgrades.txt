@@ -157,8 +157,8 @@ KNOWN ISSUES / RISKS (mruby runtime)
   - Tone gray (desaturation) isn't applied; red/green/blue tone is.
   - Sprite#tone, Sprite wave effect, Bitmap#radial_blur (approximated).
   - Graphics.transition with an image falls back to a plain fade.
-  - Graphics.snap_to_bitmap returns a black image (no GPU read-back yet).
-    Menus that blur the map behind them will show black instead.
+  - Graphics.snap_to_bitmap copies the last frame that was drawn. Changes
+    made since then aren't in the picture.
   - Viewport tone/color tint everything inside the viewport's rectangle,
     including what's behind it (the same as mkxp does).
 

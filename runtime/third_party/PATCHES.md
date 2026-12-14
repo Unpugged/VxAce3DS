@@ -109,5 +109,28 @@ A game makes ~14,000 method calls per frame, and calling, looking up and returni
 - `method_epoch` goes up whenever a cached method may have changed, so anything that depends on a method can check one number.
 - `mrb_vm_forget_irep` drops what is cached for a piece of bytecode when it's freed, since another may get its address.
 
+### Compiled scripts (`MRB_VXACE_JIT`)
+
+`source/jit.c` translates busy Ruby methods to ARM code; `source/jit_stubs.s` has the routines they share. Read the comment
+at the top of `jit.c` first. mruby's side, all behind the define `MRB_VXACE_JIT` (set in `mruby_config/3ds.rb` and the Makefile):
+
+- `src/vm.c`: counts how often each method, block and loop is entered, and has it compiled at 250 (`MRB_JIT_HOT`).
+  `L_JIT_FRAME`, `L_JIT_RESUME` and `L_JIT_RUN` move to compiled code. It comes back for any instruction it can't do; after
+  that one, `retry_table` in place of `optable` sends the interpreter to `L_JIT_RETRY`, which goes back again.
+- `mrb_callinfo.native_ret`: where compiled code goes on when a frame returns. Every other place that pushes a frame must clear it.
+- `mrb_irep` has five more fields, the code and where each instruction is in it.
+- `mrbgems/mruby-compiler/src/cdump.c`: the ireps of mruby's own Ruby code aren't `const`, so they can be compiled too.
+- `const_epoch` goes up whenever a constant may have changed, like `method_epoch`.
+
+To run without it, make an empty file `sd:/rpgcia/vxace3ds/nojit`. `tests/jit.rb` checks everything that gets translated:
+its output has to be the same with and without the compiler, and on the PC (`mruby.exe tests/jit.rb`). Run it with
+`MRB_JIT_HOT` set to 1 as well after changing the compiler.
+
+### Wrong sums of big negative numbers
+
+`mrbgems/mruby-bigint/core/bigint.c`: where `Integer` has 32 bits, adding to a negative Bignum could turn it positive
+(`mpz_add_int` always set the sign when the number got a digit longer), and adding or subtracting -2**31 went wrong.
+Upstream bug, worth reporting.
+
 `source/ruby/05_collections.rb` belongs with the method calls above: Array and Hash iterators that upstream only has in Enumerable, where
 every element costs a temporary array.

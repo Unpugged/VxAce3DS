@@ -13,6 +13,7 @@
 #include <mruby/variable.h>
 
 #include "controls.h"
+#include "jit.h"
 #include "log.h"
 #include "pagealloc.h"
 #include "rgss/binding.h"
@@ -121,11 +122,10 @@ static mrb_value g_transition(mrb_state* mrb, mrb_value self)
 /* Reading the GPU frame back isn't done yet; give the game a blank bitmap it can still use. */
 static mrb_value g_snap_to_bitmap(mrb_state* mrb, mrb_value self)
 {
-	rgss_warn_once("Graphics.snap_to_bitmap (returns a black image)");
 	mrb_value bmp = bitmap_new(mrb, graphics_width(), graphics_height());
 	Bitmap* b = bitmap_get(mrb, bmp);
-	uint8_t* px = bitmap_pixels_w(mrb, b);
-	for (size_t i = 0; i < (size_t)b->width * b->height; i++) px[i * 4 + 3] = 255;
+	graphics_snap(bitmap_pixels_w(mrb, b));
+	bitmap_mark_dirty(b, 0, 0, b->width, b->height);
 	return bmp;
 }
 
@@ -387,6 +387,7 @@ void ruby_run(void)
 	mrb_vxace_live_bytes = pagealloc_live;   /* lets big dead buffers trigger a major collection */
 	mrb_state* mrb = mrb_open();
 	if (!mrb) { log_printf("mruby: out of memory\n"); return; }
+	jit_init();
 	define_bindings(mrb);
 	mrb_load_irep(mrb, rgss_prelude);
 	if (mrb->exc)

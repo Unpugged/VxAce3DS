@@ -1,18 +1,19 @@
 diff --git a/include/mruby.h b/include/mruby.h
-index 6c5f660..07a94f5 100644
+index 6c5f660..9b4644c 100644
 --- a/include/mruby.h
 +++ b/include/mruby.h
-@@ -187,6 +187,9 @@ typedef struct {
+@@ -187,6 +187,10 @@ typedef struct {
      struct RClass *target_class;
      const void *keep_context;   /* if NULL, it means that the fiber has switched; for internal use */
    } u;
 +#ifdef MRB_32BIT
-+  uint32_t pad;                 /* VxAce3DS: 32 bytes, so a frame's index is a shift instead of a division */
++  void *native_ret;             /* VxAce3DS: where compiled code goes on when this frame returns, or NULL (the
++                                   runtime's jit.c). Also makes this 32 bytes, so a frame's index is a shift */
 +#endif
  } mrb_callinfo;
  
  enum mrb_fiber_state {
-@@ -241,14 +244,6 @@ mrb_static_assert_powerof2(MRB_METHOD_CACHE_SIZE);
+@@ -241,14 +245,6 @@ mrb_static_assert_powerof2(MRB_METHOD_CACHE_SIZE);
  # define MRB_METHOD_CACHE_SIZE (1<<8)
  #endif
  
@@ -27,7 +28,7 @@ index 6c5f660..07a94f5 100644
  /**
   * Function pointer type for a function callable by mruby.
   *
-@@ -274,17 +269,8 @@ struct mrb_cache_entry {
+@@ -274,17 +270,8 @@ struct mrb_cache_entry {
    struct RClass *c, *c0;
    mrb_sym mid;
    mrb_method_t m;
@@ -47,7 +48,7 @@ index 6c5f660..07a94f5 100644
  };
  #endif
  
-@@ -305,6 +291,22 @@ struct mrb_const_cache_entry {
+@@ -305,6 +292,22 @@ struct mrb_const_cache_entry {
  };
  #endif
  
@@ -70,7 +71,7 @@ index 6c5f660..07a94f5 100644
  struct mrb_jmpbuf;
  
  typedef void (*mrb_atexit_func)(mrb_state*);
-@@ -391,11 +393,13 @@ struct mrb_state {
+@@ -391,11 +394,15 @@ struct mrb_state {
  
  #ifndef MRB_NO_METHOD_CACHE
    struct mrb_cache_entry cache[MRB_METHOD_CACHE_SIZE];
@@ -83,6 +84,8 @@ index 6c5f660..07a94f5 100644
 -  struct mrb_iv_cache_entry iv_cache[MRB_IV_CACHE_SIZE];
 -#endif
 +  uint32_t method_epoch;                  /* VxAce3DS: changes whenever a cached method may have */
++  uint32_t const_epoch;                   /* the same for constants */
++  mrb_value jit_ret;                      /* result of a C function that switched fibers (jit.c) */
 +  struct mrb_gv_cache_entry gv_cache[MRB_GV_CACHE_SIZE];
 +  struct mrb_frozen_lit frozen_lit[MRB_FROZEN_LIT_SIZE];
  
@@ -103,7 +106,7 @@ index 33c0b90..59cdd5e 100644
  /* ROM table entry: 3rd param is MRB_ARGS_*() optionally OR'd with MRB_MT_PRIVATE. */
  #define MRB_MT_ENTRY(fn, sym, flags) \
 diff --git a/include/mruby/internal.h b/include/mruby/internal.h
-index d61f580..6b54c08 100644
+index d61f580..29d8ac3 100644
 --- a/include/mruby/internal.h
 +++ b/include/mruby/internal.h
 @@ -38,6 +38,7 @@ void mrb_ci_svar_set(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, st
@@ -114,7 +117,28 @@ index d61f580..6b54c08 100644
  struct RClass *mrb_vm_define_class(mrb_state*, mrb_value, mrb_value, mrb_sym);
  struct RClass *mrb_vm_define_module(mrb_state*, mrb_value, mrb_sym);
  mrb_value mrb_instance_new(mrb_state *mrb, mrb_value cv);
-@@ -679,7 +680,7 @@ void mrb_free_shape(mrb_state*);
+@@ -632,6 +633,20 @@ void mrb_uni_case_unfold_range(uint32_t lo, uint32_t hi,
+ 
+ /* attr accessor bodies (class.c); the VM compares function pointers against
+    these to run attr calls without a full method-call frame */
++/* VxAce3DS: for the runtime's compiler (jit.c); all NULL without it */
++#ifdef MRB_VXACE_JIT
++extern int (*mrb_vxace_jit_run)(mrb_state *mrb, uint32_t *code);
++typedef mrb_bool mrb_vxace_compile_func(mrb_state *mrb, struct mrb_irep *irep);
++extern mrb_vxace_compile_func *mrb_vxace_jit_compile;
++extern void (*mrb_vxace_jit_forget)(struct mrb_irep *irep);
++#endif
++mrb_value mrb_bob_not(mrb_state *mrb, mrb_value self);
++mrb_value mrb_str_equal_m(mrb_state *mrb, mrb_value self);
++extern volatile int mrb_vxace_prof_pending;
++extern void (*mrb_vxace_prof_cb)(mrb_state *mrb);
++int mrb_vxace_op(mrb_state *mrb, uint32_t insn, uint32_t a, uint16_t b);
++mrb_callinfo *mrb_vxace_cipop(mrb_state *mrb);
++mrb_value mrb_vxace_frozen_literal(mrb_state *mrb, const struct mrb_irep *irep, uint32_t b);
+ mrb_value mrb_attr_reader(mrb_state *mrb, mrb_value obj);
+ mrb_value mrb_attr_writer(mrb_state *mrb, mrb_value obj);
+ 
+@@ -679,7 +694,7 @@ void mrb_free_shape(mrb_state*);
   * set of IVs (assigned in the same order) share the same shape,
   * eliminating per-object key storage.
   *
@@ -123,7 +147,7 @@ index d61f580..6b54c08 100644
   * RHash, etc. keep a traditional iv_tbl. Defined here (not variable.c) so
   * the VM can inline the shaped fast path of OP_GETIV/OP_SETIV.
   */
-@@ -694,55 +695,54 @@ typedef struct mrb_iv_shape {
+@@ -694,55 +709,54 @@ typedef struct mrb_iv_shape {
    struct mrb_iv_shape *sibling;   /* next child of same parent */
    mrb_sym edge;                   /* IV sym added from parent */
    uint16_t count;                 /* number of IV slots */
@@ -209,6 +233,31 @@ index d61f580..6b54c08 100644
  /* VM */
  #define MRB_CI_VISIBILITY(ci) MRB_FLAGS_GET((ci)->vis, 0, 2)
  #define MRB_CI_SET_VISIBILITY(ci, visi) MRB_FLAGS_SET((ci)->vis, 0, 2, visi)
+diff --git a/include/mruby/irep.h b/include/mruby/irep.h
+index ab0b125..43d10e7 100644
+--- a/include/mruby/irep.h
++++ b/include/mruby/irep.h
+@@ -77,11 +77,20 @@ struct mrb_irep {
+   uint16_t plen, slen;
+   uint16_t rlen;
+   uint16_t refcnt;
++#ifdef MRB_VXACE_JIT
++  /* VxAce3DS: the runtime's compiled code for this irep (jit.c) */
++  void *jit_entry;
++  uint16_t *jit_map;  /* place of each bytecode instruction in jit_code, or 0; NULL if not compiled */
++  uint32_t *jit_code;
++  void *jit_sites;
++  uint32_t jit_count; /* times entered, until it's compiled */
++#endif
+ };
+ 
+ #define MRB_ISEQ_NO_FREE 1
+ #define MRB_IREP_NO_FREE 2
+ #define MRB_IREP_STATIC (MRB_ISEQ_NO_FREE | MRB_IREP_NO_FREE)
++#define MRB_IREP_WRITABLE 8 /* VxAce3DS: a static irep that isn't in read-only memory */
+ #define MRB_IREP_CONSOLIDATED 4  /* pool/syms/reps packed with irep struct */
+ 
+ MRB_API mrb_irep *mrb_add_irep(mrb_state *mrb);
 diff --git a/include/mruby/object.h b/include/mruby/object.h
 index 0540644..50061b8 100644
 --- a/include/mruby/object.h
@@ -238,6 +287,55 @@ index 437fe1a..ba61d3a 100644
        # The names given here are the ones `mrbc` records for a backtrace, so
        # they are the names the sources have from the tree wherever the build
        # compiles by those, and `mrbc` is run from the tree to read them. This
+diff --git a/mrbgems/mruby-bigint/core/bigint.c b/mrbgems/mruby-bigint/core/bigint.c
+index fdce1c2..b75d761 100644
+--- a/mrbgems/mruby-bigint/core/bigint.c
++++ b/mrbgems/mruby-bigint/core/bigint.c
+@@ -592,7 +592,7 @@ mpz_add_int(mpz_ctx_t *ctx, mpz_t *x, mrb_int n)
+   if (n == 0) return;
+ 
+   // Assume x is positive and n is a small positive integer
+-  mp_dbl_limb carry = n; // Initialize carry with n
++  mp_dbl_limb carry = (mp_limb)n; // Initialize carry with n (VxAce3DS: not sign-extended)
+   for (size_t i = 0; i < x->sz && carry; i++) {
+     carry += (mp_dbl_limb)x->p[i]; // Add current limb and carry
+     x->p[i] = LOW(carry);          // Store lower 32 bits in current limb
+@@ -602,7 +602,7 @@ mpz_add_int(mpz_ctx_t *ctx, mpz_t *x, mrb_int n)
+   if (carry != 0) {
+     mpz_realloc(ctx, x, x->sz + 1);
+     x->p[x->sz-1] = (mp_limb)carry;
+-    x->sn = 1;
++    if (x->sn == 0) x->sn = 1;   /* VxAce3DS: was always 1, so a negative number could turn positive */
+   }
+   trim(x);
+ }
+@@ -5586,8 +5586,8 @@ int_fit_limb_p(mrb_int i)
+   // if mp_limb is int32_t
+   return (i > INT32_MIN && i <= INT32_MAX);
+ # else
+-  // if mp_limb is also int32_t, it always fits
+-  return TRUE;
++  // if mp_limb is also int32_t, it always fits; but callers negate it (VxAce3DS)
++  return (i > INT32_MIN);
+ # endif
+ #else /* if DIG_SIZE == 16 */
+   // if mp_limb is int16_t
+diff --git a/mrbgems/mruby-compiler/src/cdump.c b/mrbgems/mruby-compiler/src/cdump.c
+index 61b0cd8..b454602 100644
+--- a/mrbgems/mruby-compiler/src/cdump.c
++++ b/mrbgems/mruby-compiler/src/cdump.c
+@@ -510,9 +510,9 @@ cdump_irep_struct(mrc_ccontext *c, const mrc_irep *irep, uint8_t flags, FILE *fp
+ 
+ 
+   /* dump irep */
+-  fprintf(fp, "static const mrb_irep %s_irep_%d = {\n", name, n);
++  fprintf(fp, "static mrb_irep %s_irep_%d = {\n", name, n);
+   fprintf(fp,   "  %d,%d,%d,\n", irep->nlocals, irep->nregs, irep->clen);
+-  fprintf(fp,   "  MRB_IREP_STATIC,%s_iseq_%d,\n", name, n);
++  fprintf(fp,   "  MRB_IREP_STATIC|MRB_IREP_WRITABLE,%s_iseq_%d,\n", name, n);
+   if (0 < irep->plen) {
+     fprintf(fp, "  %s_pool_%d,", name, n);
+   }
 diff --git a/mrbgems/mruby-compiler/src/codegen.c b/mrbgems/mruby-compiler/src/codegen.c
 index 14e0ebd..aac064e 100644
 --- a/mrbgems/mruby-compiler/src/codegen.c
@@ -1081,7 +1179,7 @@ index cd5f9c3..52ae58f 100644
    MRB_MT_ENTRY(mrb_ary_unshift_m,    MRB_SYM(unshift),         MRB_ARGS_ANY()),                    /* 15.2.12.5.30 */
    MRB_MT_ENTRY(mrb_ary_to_a,         MRB_SYM(to_a),            MRB_ARGS_NONE()),
 diff --git a/src/class.c b/src/class.c
-index 38554ad..f2aa495 100644
+index 38554ad..6e949e5 100644
 --- a/src/class.c
 +++ b/src/class.c
 @@ -1067,9 +1067,11 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
@@ -1108,11 +1206,12 @@ index 38554ad..f2aa495 100644
  }
  
  /* clear method cache for a class */
-@@ -2839,16 +2843,25 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
+@@ -2839,16 +2843,26 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
    for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
      if (mc->c == c || mc->c0 == c) mc->c = NULL;
    }
 +  mrb->method_epoch++;
++  mrb->const_epoch++;
  }
  
 +/* VxAce3DS: position of a method name in mrb->cache_mids */
@@ -1134,7 +1233,7 @@ index 38554ad..f2aa495 100644
  }
  #endif // MRB_NO_METHOD_CACHE
  
-@@ -2974,8 +2987,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
+@@ -2974,8 +2988,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
    mrb_method_t m;
  #ifndef MRB_NO_METHOD_CACHE
    struct RClass *oc = c;
@@ -1145,7 +1244,7 @@ index 38554ad..f2aa495 100644
  
    /* check way 0 */
    if (mc->c == c && mc->mid == mid) {
-@@ -3008,6 +3021,9 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
+@@ -3008,6 +3022,9 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
          mc->c0 = c;
          mc->mid = mid;
          mc->m = m;
@@ -1155,7 +1254,16 @@ index 38554ad..f2aa495 100644
  #endif
          return m;
        }
-@@ -3495,7 +3511,9 @@ mrb_class_name(mrb_state *mrb, struct RClass* c)
+@@ -3313,7 +3330,7 @@ mrb_do_nothing(mrb_state *mrb, mrb_value cv)
+   return mrb_nil_value();
+ }
+ 
+-static mrb_value
++mrb_value
+ mrb_bob_not(mrb_state *mrb, mrb_value cv)
+ {
+   return mrb_bool_value(!mrb_test(cv));
+@@ -3495,7 +3512,9 @@ mrb_class_name(mrb_state *mrb, struct RClass* c)
    if (c == NULL) return NULL;
  
    mrb_value name = class_name_str(mrb, c);
@@ -1166,7 +1274,7 @@ index 38554ad..f2aa495 100644
  }
  
  /*
-@@ -4647,7 +4665,7 @@ static const mrb_irep neq_irep = {
+@@ -4647,7 +4666,7 @@ static const mrb_irep neq_irep = {
  };
  
  mrb_alignas(8)
@@ -1175,7 +1283,7 @@ index 38554ad..f2aa495 100644
    NULL, MRB_TT_PROC, MRB_GC_RED, MRB_OBJ_IS_FROZEN, MRB_PROC_SCOPE | MRB_PROC_STRICT,
    { &neq_irep }, NULL, { NULL }
  };
-@@ -4655,7 +4673,7 @@ static const struct RProc neq_proc = {
+@@ -4655,7 +4674,7 @@ static const struct RProc neq_proc = {
  /* ---------------------------*/
  static const mrb_mt_entry bob_rom_entries[] = {
    MRB_MT_ENTRY(mrb_obj_equal_m,       MRB_OPSYM(eq),                       MRB_ARGS_REQ(1)),                                   /* 15.3.1.3.1  */
@@ -1184,7 +1292,7 @@ index 38554ad..f2aa495 100644
    MRB_MT_ENTRY(mrb_obj_id_m,          MRB_SYM(__id__),                     MRB_ARGS_NONE()),                                   /* 15.3.1.3.4  */
    MRB_MT_ENTRY(mrb_f_send,            MRB_SYM(__send__),                   MRB_ARGS_REQ(1)|MRB_ARGS_REST()|MRB_ARGS_BLOCK()),  /* 15.3.1.3.5  */
    MRB_MT_ENTRY(mrb_obj_equal_m,       MRB_SYM_Q(equal),                    MRB_ARGS_REQ(1)),                                   /* 15.3.1.3.11 */
-@@ -4747,7 +4765,7 @@ mrb_init_class(mrb_state *mrb)
+@@ -4747,7 +4766,7 @@ mrb_init_class(mrb_state *mrb)
    MRB_MT_INIT_ROM(mrb, bob, bob_rom_entries);
  
    mrb_method_t m;
@@ -1794,7 +1902,7 @@ index ec90d9a..26d67d4 100644
    MRB_MT_ENTRY(nil_inspect, MRB_SYM(inspect), MRB_ARGS_NONE()),
    MRB_MT_ENTRY(nil_match,   MRB_OPSYM(match), MRB_ARGS_REQ(1)),
 diff --git a/src/state.c b/src/state.c
-index ca3e683..1f2da81 100644
+index ca3e683..92f7e36 100644
 --- a/src/state.c
 +++ b/src/state.c
 @@ -22,6 +22,7 @@ void mrb_gc_destroy(mrb_state*, mrb_gc *gc);
@@ -1805,18 +1913,30 @@ index ca3e683..1f2da81 100644
  void mrb_init_shape(mrb_state*);
  void mrb_free_shape(mrb_state*);
  
-@@ -144,6 +145,7 @@ mrb_irep_free(mrb_state *mrb, mrb_irep *irep)
+@@ -144,6 +145,10 @@ mrb_irep_free(mrb_state *mrb, mrb_irep *irep)
    mrb_bool consolidated;
  
    if (irep->flags & MRB_IREP_NO_FREE) return;
 +  mrb_vm_forget_irep(mrb, irep);
++#ifdef MRB_VXACE_JIT
++  if (irep->jit_map && mrb_vxace_jit_forget) mrb_vxace_jit_forget(irep);
++#endif
    consolidated = (irep->flags & MRB_IREP_CONSOLIDATED) != 0;
    if (!(irep->flags & MRB_ISEQ_NO_FREE))
      mrb_free(mrb, (void*)irep->iseq);
 diff --git a/src/string.c b/src/string.c
-index 4074216..1e0b327 100644
+index 4074216..5fdb169 100644
 --- a/src/string.c
 +++ b/src/string.c
+@@ -1808,7 +1808,7 @@ mrb_str_equal(mrb_state *mrb, mrb_value str1, mrb_value str2)
+  *
+  *   caution:if `str` `<=>` `obj` returns zero.
+  */
+-static mrb_value
++mrb_value
+ mrb_str_equal_m(mrb_state *mrb, mrb_value str1)
+ {
+   mrb_value str2 = mrb_get_arg1(mrb);
 @@ -4476,7 +4476,7 @@ static const mrb_mt_entry string_rom_entries[] = {
    MRB_MT_ENTRY(mrb_str_chop_bang,       MRB_SYM_B(chop),          MRB_ARGS_NONE()),                   /* 15.2.10.5.12 */
    MRB_MT_ENTRY(mrb_str_downcase,        MRB_SYM(downcase),        MRB_ARGS_NONE()),                   /* 15.2.10.5.13 */
@@ -2106,7 +2226,7 @@ index c8428d8..7d10d69 100644
      mrb->symhash = NULL;
    }
 diff --git a/src/variable.c b/src/variable.c
-index 84ddc88..55ead31 100644
+index 84ddc88..06ee49d 100644
 --- a/src/variable.c
 +++ b/src/variable.c
 @@ -246,6 +246,32 @@ iv_free(mrb_state *mrb, iv_tbl *t)
@@ -2184,7 +2304,15 @@ index 84ddc88..55ead31 100644
    }
  }
  
-@@ -1646,6 +1686,7 @@ mrb_gv_define_virtual(mrb_state *mrb, mrb_sym sym, mrb_value (*get)(mrb_state*),
+@@ -1451,6 +1491,7 @@ mrb_const_cache_clear(mrb_state *mrb)
+   for (int i=0; i<MRB_CONST_CACHE_SIZE; cc++,i++) {
+     cc->irep = NULL;
+   }
++  mrb->const_epoch++;
+ }
+ #endif
+ 
+@@ -1646,6 +1687,7 @@ mrb_gv_define_virtual(mrb_state *mrb, mrb_sym sym, mrb_value (*get)(mrb_state*),
      mrb->globals = iv_new(mrb);
    }
    iv_put(mrb, mrb->globals, sym, mrb_obj_value(d));
@@ -2192,7 +2320,7 @@ index 84ddc88..55ead31 100644
  }
  
  /*
-@@ -1663,10 +1704,15 @@ MRB_API mrb_value
+@@ -1663,10 +1705,15 @@ MRB_API mrb_value
  mrb_gv_get(mrb_state *mrb, mrb_sym sym)
  {
    mrb_value v;
@@ -2209,7 +2337,7 @@ index 84ddc88..55ead31 100644
      return v;
    }
    return mrb_nil_value();
-@@ -1702,6 +1748,7 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
+@@ -1702,6 +1749,7 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
      return NULL;
    }
    iv_put(mrb, t, sym, val);
@@ -2217,7 +2345,7 @@ index 84ddc88..55ead31 100644
    return NULL;
  }
  
-@@ -1718,6 +1765,12 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
+@@ -1718,6 +1766,12 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
  MRB_API void
  mrb_gv_set(mrb_state *mrb, mrb_sym sym, mrb_value v)
  {
@@ -2230,7 +2358,7 @@ index 84ddc88..55ead31 100644
    if (!mrb->globals) {
      mrb->globals = iv_new(mrb);
    }
-@@ -1738,6 +1791,7 @@ MRB_API void
+@@ -1738,6 +1792,7 @@ MRB_API void
  mrb_gv_remove(mrb_state *mrb, mrb_sym sym)
  {
    iv_del(mrb, mrb->globals, sym, NULL);
@@ -2239,22 +2367,73 @@ index 84ddc88..55ead31 100644
  
  static int
 diff --git a/src/vm.c b/src/vm.c
-index c1faed2..69aae80 100644
+index c1faed2..144a7a3 100644
 --- a/src/vm.c
 +++ b/src/vm.c
-@@ -21,6 +21,11 @@
+@@ -21,6 +21,22 @@
  #include <mruby/dump.h>
  #include <mruby/internal.h>
  
 +/* VxAce3DS: sampling profiler hook (runtime/source/prof.c). A timer thread sets the flag; the next
 + * method send calls back on the interpreter's own thread, where the call stack is safe to read. */
++/* VxAce3DS: the runtime's compiler (jit.c), if there is one */
++#ifdef MRB_VXACE_JIT
++int (*mrb_vxace_jit_run)(mrb_state *mrb, uint32_t *code);
++mrb_vxace_compile_func *mrb_vxace_jit_compile;
++void (*mrb_vxace_jit_forget)(mrb_irep *irep);
++#define MRB_JIT_HOT 250      /* compile a method, block or loop when it's entered this often */
++#define CI_NO_NATIVE(ci) ((ci)->native_ret = NULL)
++#else
++#define CI_NO_NATIVE(ci) ((void)0)
++#endif
++
 +volatile int mrb_vxace_prof_pending = 0;
 +void (*mrb_vxace_prof_cb)(mrb_state *mrb) = NULL;
 +
  #ifdef MRB_NO_STDIO
  #if defined(__cplusplus)
  extern "C" {
-@@ -3046,6 +3051,49 @@ vm_call_proc(mrb_state *mrb, const struct RProc *p, mrb_int nargs,
+@@ -860,6 +876,7 @@ cipush(mrb_state *mrb, mrb_int push_stacks, uint8_t cci, struct RClass *target_c
+   }
+   ci->mid = mid;
+   CI_PROC_SET(ci, proc);
++  CI_NO_NATIVE(ci);
+   ci->blk = blk;
+   ci->stack = ci[-1].stack + push_stacks;
+   ci->n = argc & 0xf;
+@@ -2254,6 +2271,8 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
+ 
+ #ifdef MRB_USE_VM_SWITCH_DISPATCH
+ 
++#define ENTER_FRAME do { JUMP; } while (0)
++#define RESUME_FRAME JUMP
+ #define INIT_DISPATCH for (;;) { CALL_CODE_HOOKS(); switch (insn) {
+ #define CASE(insn,ops) case insn: DECODE_OPERANDS(ops); L_ ## insn ## _BODY:
+ #define NEXT goto L_END_DISPATCH
+@@ -2262,10 +2281,20 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
+ 
+ #else
+ 
+-#define INIT_DISPATCH JUMP; return mrb_nil_value();
++#define INIT_DISPATCH ENTER_FRAME; return mrb_nil_value();
+ #define CASE(insn,ops) L_ ## insn: DECODE_OPERANDS(ops); L_ ## insn ## _BODY:
+-#define NEXT RETURN_IF_TASK_STOPPED(mrb); CALL_CODE_HOOKS(); goto *optable[insn]
++#define NEXT RETURN_IF_TASK_STOPPED(mrb); CALL_CODE_HOOKS(); goto *DISPATCH_TABLE[insn]
+ #define JUMP NEXT
++/* VxAce3DS: at the start of a method, block or loop, and after returning to one: go on in compiled code if there is some */
++#ifdef MRB_VXACE_JIT
++#define DISPATCH_TABLE table
++#define ENTER_FRAME goto L_JIT_FRAME
++#define RESUME_FRAME goto L_JIT_RESUME
++#else
++#define DISPATCH_TABLE optable
++#define ENTER_FRAME do { JUMP; } while (0)
++#define RESUME_FRAME JUMP
++#endif
+ #define END_DISPATCH RETURN_IF_TASK_STOPPED(mrb)
+ 
+ #endif
+@@ -3046,6 +3075,80 @@ vm_call_proc(mrb_state *mrb, const struct RProc *p, mrb_int nargs,
  #define VM_SET_FLOAT_VALUE(r,f) SET_FLOAT_VALUE(mrb,r,f)
  #endif
  
@@ -2301,10 +2480,41 @@ index c1faed2..69aae80 100644
 +  }
 +}
 +
++/* VxAce3DS: instructions that compiled code has done here. The result is VM_NEXT, VM_RAISE, or that it takes
++   a method call; then nothing has changed that doing the instruction again doesn't put right. */
++int
++mrb_vxace_op(mrb_state *mrb, uint32_t insn, uint32_t a, uint16_t b)
++{
++  mrb_sym mid;
++
++  switch (insn) {
++  case OP_GETIDX: return vm_op_getidx(mrb, a, &mid);
++  case OP_GETIDX0: return vm_op_getidx0(mrb, a, b, &mid);
++  case OP_SETIDX: return vm_op_setidx(mrb, a, &mid);
++  case OP_DIV: return vm_op_div(mrb, a, &mid);
++  case OP_BLKPUSH: return vm_op_blkpush(mrb, a, b);
++  case OP_ARGARY: return vm_op_argary(mrb, a, b);
++  case OP_ENTER: return vm_op_enter(mrb, a);
++  default: return VM_SEND_SYM;
++  }
++}
++
++mrb_callinfo*
++mrb_vxace_cipop(mrb_state *mrb)
++{
++  return cipop(mrb);
++}
++
++mrb_value
++mrb_vxace_frozen_literal(mrb_state *mrb, const mrb_irep *irep, uint32_t b)
++{
++  return frozen_literal(mrb, irep, b);
++}
++
  /**
   * @brief Executes a sequence of mruby bytecode instructions.
   *
-@@ -3087,6 +3135,10 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
+@@ -3087,6 +3190,10 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
    uint16_t c;
    mrb_sym mid;
    const struct mrb_irep_catch_handler *ch;
@@ -2315,7 +2525,33 @@ index c1faed2..69aae80 100644
  
  #ifndef MRB_USE_VM_SWITCH_DISPATCH
    static const void * const optable[] = {
-@@ -3241,6 +3293,13 @@ RETRY_TRY_BLOCK:
+@@ -3094,6 +3201,15 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
+ #include <mruby/ops.h>
+ #undef OPCODE
+   };
++#ifdef MRB_VXACE_JIT
++  /* In use after compiled code has left an instruction to the interpreter: runs L_JIT_RETRY before the next one. */
++  static const void * const retry_table[] = {
++#define OPCODE(x,_) &&L_JIT_RETRY,
++#include <mruby/ops.h>
++#undef OPCODE
++  };
++  const void * const *table = optable;
++#endif
+ #endif
+ 
+   mrb->exc = NULL;
+@@ -3106,6 +3222,9 @@ RETRY_TRY_BLOCK:
+ 
+   MRB_TRY(&c_jmp) {
+ 
++#ifdef MRB_VXACE_JIT
++  table = optable;
++#endif
+   if (mrb_unlikely(mrb->exc)) {
+     mrb_gc_arena_restore(mrb, ai);
+     if (mrb->exc->tt == MRB_TT_BREAK)
+@@ -3241,6 +3360,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_GETGV, BB) {
@@ -2329,7 +2565,7 @@ index c1faed2..69aae80 100644
        mrb_value val = mrb_gv_get(mrb, irep->syms[b]);
        ci = mrb->c->ci;
        regs[a] = val;
-@@ -3270,7 +3329,7 @@ RETRY_TRY_BLOCK:
+@@ -3270,7 +3396,7 @@ RETRY_TRY_BLOCK:
        mrb_value recv = regs[0];
        /* shaped fast path: self is almost always a plain object here, and the
           lookup neither allocates nor raises, so ci stays valid */
@@ -2338,7 +2574,7 @@ index c1faed2..69aae80 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3295,7 +3354,7 @@ RETRY_TRY_BLOCK:
+@@ -3295,7 +3421,7 @@ RETRY_TRY_BLOCK:
        /* shaped fast path: only overwrite an already-present slot on an
           unfrozen object; shape transitions, frozen errors and non-objects
           take the full path */
@@ -2347,7 +2583,29 @@ index c1faed2..69aae80 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv && !mrb_frozen_p(o)) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3478,6 +3537,8 @@ RETRY_TRY_BLOCK:
+@@ -3418,11 +3544,13 @@ RETRY_TRY_BLOCK:
+ 
+     CASE(OP_JMP, S) {
+       ci->pc += (int16_t)a;
++      if ((int16_t)a < 0) ENTER_FRAME;
+       JUMP;
+     }
+     CASE(OP_JMPIF, BS) {
+       if (mrb_test(regs[a])) {
+         ci->pc += (int16_t)b;
++        if ((int16_t)b < 0) ENTER_FRAME;
+         JUMP;
+       }
+       NEXT;
+@@ -3430,6 +3558,7 @@ RETRY_TRY_BLOCK:
+     CASE(OP_JMPNOT, BS) {
+       if (!mrb_test(regs[a])) {
+         ci->pc += (int16_t)b;
++        if ((int16_t)b < 0) ENTER_FRAME;
+         JUMP;
+       }
+       NEXT;
+@@ -3478,6 +3607,8 @@ RETRY_TRY_BLOCK:
          case MRB_TT_BREAK:
          case MRB_TT_EXCEPTION:
            exc = mrb_obj_value(mrb->exc);
@@ -2356,7 +2614,7 @@ index c1faed2..69aae80 100644
            break;
          default:
            mrb_assert(!"bad mrb_type");
-@@ -3577,13 +3638,13 @@ RETRY_TRY_BLOCK:
+@@ -3577,13 +3708,13 @@ RETRY_TRY_BLOCK:
      CASE(OP_SSEND, BBB) {
        regs[a] = regs[0];
      }
@@ -2372,7 +2630,7 @@ index c1faed2..69aae80 100644
  
      CASE(OP_SSENDB, BBB) {
        regs[a] = regs[0];
-@@ -3591,12 +3652,45 @@ RETRY_TRY_BLOCK:
+@@ -3591,12 +3722,46 @@ RETRY_TRY_BLOCK:
      goto L_SENDB;
  
      CASE(OP_SEND, BBB)
@@ -2407,6 +2665,7 @@ index c1faed2..69aae80 100644
 +      nci->mid = mid;
 +      nci->proc = p;
 +      nci->blk = NULL;
++      CI_NO_NATIVE(nci);
 +      mrb_value *st = nci->stack = ci->stack + a;
 +      SET_NIL_VALUE(st[c+1]);
 +      nci->u.target_class = mc->c0;
@@ -2415,12 +2674,12 @@ index c1faed2..69aae80 100644
 +      irep = p->body.irep;
 +      ci->pc = irep->iseq;
 +      if (mrb_unlikely(st + ((irep->nregs < 4) ? 4 : irep->nregs) >= mrb->c->stend)) stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
-+      JUMP;
++      ENTER_FRAME;
 +    }
  
      L_SEND_SYM:
      c = 1;
-@@ -3608,6 +3702,142 @@ RETRY_TRY_BLOCK:
+@@ -3608,6 +3773,143 @@ RETRY_TRY_BLOCK:
      L_SENDB:
      mid = irep->syms[b];
      L_SENDB_SYM:
@@ -2532,6 +2791,7 @@ index c1faed2..69aae80 100644
 +      nci->mid = called;
 +      nci->proc = p;
 +      nci->blk = blk;
++      CI_NO_NATIVE(nci);
 +      nci->stack = ci->stack + a;
 +      nci->u.target_class = mc->c0;
 +      if (mrb->c->svars) mrb->c->svars[nci - mrb->c->cibase] = NULL;
@@ -2541,7 +2801,7 @@ index c1faed2..69aae80 100644
 +        irep = p->body.irep;
 +        ci->pc = irep->iseq;
 +        stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
-+        JUMP;
++        ENTER_FRAME;
 +      }
 +      ci->pc = NULL;
 +      mrb_func_t func = mc->m.as.func;
@@ -2563,7 +2823,16 @@ index c1faed2..69aae80 100644
      {
        mrb_method_t m;
        mrb_value recv, blk;
-@@ -3731,6 +3961,9 @@ RETRY_TRY_BLOCK:
+@@ -3715,7 +4017,7 @@ RETRY_TRY_BLOCK:
+           irep = p->body.irep;
+           stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
+           ci->pc = irep->iseq;
+-          JUMP;
++          ENTER_FRAME;
+         }
+         else {
+           if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
+@@ -3731,6 +4033,9 @@ RETRY_TRY_BLOCK:
  
        /* cfunc epilogue */
        mrb_gc_arena_shrink(mrb, ai);
@@ -2573,7 +2842,26 @@ index c1faed2..69aae80 100644
        if (mrb_unlikely(mrb->exc)) goto L_RAISE;
        ci = mrb->c->ci;
        if (!ci->u.keep_context) { /* return from context modifying method (resume/yield) */
-@@ -3776,6 +4009,32 @@ RETRY_TRY_BLOCK:
+@@ -3747,6 +4052,9 @@ RETRY_TRY_BLOCK:
+       ci->stack[0] = recv;
+       /* pop stackpos */
+       ci = cipop(mrb);
++#ifdef MRB_VXACE_JIT
++      if (ci->pc == irep->iseq) ENTER_FRAME;   /* the C function left a Ruby frame to run (exec_irep) */
++#endif
+       JUMP;
+     }
+ 
+@@ -3767,7 +4075,7 @@ RETRY_TRY_BLOCK:
+       ci = mrb->c->ci;
+       if (r == VM_RAISE) goto L_RAISE;
+       if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
+-      JUMP;
++      ENTER_FRAME;
+     }
+ 
+     CASE(OP_BLKCALL, BB) {
+@@ -3776,6 +4084,33 @@ RETRY_TRY_BLOCK:
          mrb_raisef(mrb, E_TYPE_ERROR, "wrong type %T (expected Proc)", regs[a]);
        }
        const struct RProc *p = mrb_proc_ptr(regs[a]);
@@ -2589,6 +2877,7 @@ index c1faed2..69aae80 100644
 +        nci->mid = e->mid;
 +        nci->proc = p;
 +        nci->blk = NULL;
++        CI_NO_NATIVE(nci);
 +        nci->stack = ci->stack + a;
 +        nci->u.target_class = MRB_PROC_TARGET_CLASS(p);
 +        if (mrb->c->svars) mrb->c->svars[nci - mrb->c->cibase] = NULL;
@@ -2601,12 +2890,21 @@ index c1faed2..69aae80 100644
 +          do { SET_NIL_VALUE(*r); r++; } while (r < end);
 +        }
 +        regs[0] = e->stack[0];
-+        JUMP;
++        ENTER_FRAME;
 +      }
        /* CINFO_NONE rather than CINFO_DIRECT: the proc runs inside this
           mrb_vm_exec(), so a break crossing this frame is unwound here. The
           unwind throws past any frame it finds carrying another cci, out to a
-@@ -3817,6 +4076,13 @@ RETRY_TRY_BLOCK:
+@@ -3785,7 +4120,7 @@ RETRY_TRY_BLOCK:
+       ci = mrb->c->ci;
+       if (r == VM_RAISE) goto L_RAISE;
+       if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
+-      JUMP;
++      ENTER_FRAME;
+     }
+ 
+     CASE(OP_SUPER, BB) {
+@@ -3817,6 +4152,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_ENTER, W) {
@@ -2620,7 +2918,7 @@ index c1faed2..69aae80 100644
        if (vm_op_enter(mrb, a) == VM_RAISE) goto L_RAISE;
        ci = mrb->c->ci;
        irep = ci->proc->body.irep;
-@@ -3927,6 +4193,17 @@ RETRY_TRY_BLOCK:
+@@ -3927,6 +4269,17 @@ RETRY_TRY_BLOCK:
      L_RETURN_FALSE:
        v = mrb_false_value();
      L_RETURN:
@@ -2633,12 +2931,71 @@ index c1faed2..69aae80 100644
 +        mrb->c->ci = --ci;
 +        irep = ci->proc->body.irep;
 +        mrb_gc_arena_restore(mrb, ai);
-+        JUMP;
++        RESUME_FRAME;
 +      }
        /* cipop below may allocate (env unshare), and the returning frame's
           slots are no longer scanned after the pop, so keep a heap return
           value in the arena; immediates need no protection and skipping the
-@@ -4447,6 +4724,14 @@ RETRY_TRY_BLOCK:
+@@ -4015,8 +4368,58 @@ RETRY_TRY_BLOCK:
+ 
+       ci[1].stack[0] = v;
+       mrb_gc_arena_restore(mrb, ai);
++      RESUME_FRAME;
++    }
++
++#if defined(MRB_VXACE_JIT) && !defined(MRB_USE_VM_SWITCH_DISPATCH)
++    /* VxAce3DS: going to compiled code and coming back. It works on the same frames and registers, so
++       either side can go on where the other stopped: at ci->pc, in whatever frame is the current one. */
++    {
++      uint32_t off;
++    L_JIT_RETRY:   /* compiled code left one instruction to the interpreter, which has done it */
++      if (mrb_likely(irep->jit_map && mrb_vxace_jit_run)) {
++        off = irep->jit_map[ci->pc - irep->iseq];
++        if (off) goto L_JIT_RUN;
++        insn = *ci->pc;   /* not here: the interpreter does the next one too */
++        goto *optable[insn];
++      }
++      if (ci->pc != irep->iseq) {
++        table = optable;
++        JUMP;
++      }
++      /* fall through */
++    L_JIT_FRAME:
++      table = optable;
++      if (mrb_unlikely(!irep->jit_map)) {
++        if ((irep->flags & (MRB_IREP_NO_FREE|MRB_IREP_WRITABLE)) == MRB_IREP_NO_FREE) { JUMP; }
++        if (mrb_likely(++((mrb_irep*)irep)->jit_count != MRB_JIT_HOT) || !mrb_vxace_jit_compile) { JUMP; }
++        if (!mrb_vxace_jit_compile(mrb, (mrb_irep*)irep)) { JUMP; }
++      }
++    L_JIT_RESUME:
++      table = optable;
++      if (!irep->jit_map || mrb_unlikely(!mrb_vxace_jit_run)) { JUMP; }
++      off = irep->jit_map[ci->pc - irep->iseq];
++      if (!off) { JUMP; }
++    L_JIT_RUN:
++      table = optable;
++      int r = mrb_vxace_jit_run(mrb, irep->jit_code + off);
++      ci = mrb->c->ci;
++      if (r == 2) goto L_RAISE;
++      if (r == 3) {       /* a C function switched fibers, or left a Ruby frame to run */
++        cfunc_ret = mrb->jit_ret;
++        if (ci > mrb->c->cibase && ci[-1].proc && !MRB_PROC_CFUNC_P(ci[-1].proc)) irep = ci[-1].proc->body.irep;
++        goto L_CFUNC_EPILOGUE;
++      }
++      irep = ci->proc->body.irep;
++      if (r == 1) {       /* an instruction for the interpreter */
++        table = retry_table;
++        insn = *ci->pc;
++        goto *optable[insn];
++      }
++      if (ci->pc == irep->iseq && !irep->jit_map) goto L_JIT_FRAME;
+       JUMP;
+     }
++#endif
+ 
+     CASE(OP_BLKPUSH, BS) {
+       if (vm_op_blkpush(mrb, a, b) == VM_RAISE) goto L_RAISE;
+@@ -4447,6 +4850,14 @@ RETRY_TRY_BLOCK:
      CASE(OP_STRING, BB) {
        mrb_int len;
  

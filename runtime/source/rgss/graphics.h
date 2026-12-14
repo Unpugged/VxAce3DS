@@ -11,6 +11,8 @@ void graphics_exit(void);
 /* Renders the scene and presents one frame (vsynced, 60 fps). False when the app must close. */
 bool graphics_update(void);
 /* Graphics.freeze / transition(duration). transition returns false if the app must close. */
+/* Copies the last drawn frame to px: RGBA, width * height pixels. */
+void graphics_snap(uint8_t* px);
 void graphics_freeze(void);
 bool graphics_transition(int duration);
 

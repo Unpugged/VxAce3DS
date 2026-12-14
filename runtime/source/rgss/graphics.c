@@ -17,6 +17,7 @@
 
 #include "ctlpanel.h"
 #include "loadscreen.h"
+#include "jit.h"
 #include "log.h"
 #include "pgo.h"
 #include "prof.h"
@@ -573,6 +574,10 @@ static void timing_log(void)
 	unsigned h = hits, m = misses;
 	hits -= last_hits; misses -= last_misses;
 	last_hits = h; last_misses = m;
+	static unsigned last_methods;
+	unsigned methods, code, data;
+	jit_stats(&methods, &code, &data);
+	if (methods > last_methods + 20) log_printf("JIT: %u methods, %u KB code, %u KB data\n", last_methods = methods, code / 1024, data / 1024);
 #endif
 	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (core2 %.1f gpu %.1f)  evals %u mem %u slow\n", t_frames,
 	           t_script * ms, t_build * ms, t_wait * ms, t_helper * ms, C3D_GetDrawingTime(), hits, misses);
@@ -610,15 +615,40 @@ bool graphics_update(void)
 	return true;
 }
 
+static void finish_frame(void)   /* wait until the GPU has drawn the last frame */
+{
+	worker_wait();
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+}
+
+void graphics_snap(uint8_t* px)
+{
+	if (!frozen) finish_frame();
+	/* 8x8 tiles with pixels in Morton order, as in bitmap.c's swizzle_rows */
+	const u32* src = frozen ? frozen_tex.data : game_tex.data;
+	for (int y = 0; y < screen_h; y++)
+	{
+		const u32 base = ((y >> 3) * (tex_w >> 3)) << 6;
+		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
+		for (int x = 0; x < screen_w; x++, px += 4)
+		{
+			u32 c = src[base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits)];
+			px[0] = c >> 24;
+			px[1] = c >> 16;
+			px[2] = c >> 8;
+			px[3] = 255;
+		}
+	}
+}
+
 void graphics_freeze(void)
 {
 	if (frozen) return;
-	worker_wait();
-	/* Wait for the GPU to finish the last frame, then copy it: same size, same tiled layout. */
-	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-	C3D_FrameEnd(0);
-	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-	C3D_FrameEnd(0);
+	finish_frame();
+	/* same size, same tiled layout */
 	memcpy(frozen_tex.data, game_tex.data, game_tex.size);
 	C3D_TexFlush(&frozen_tex);
 	frozen = true;
