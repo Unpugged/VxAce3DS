@@ -12,6 +12,11 @@ typedef enum
 	RGSS_KEY_MAX = 30,
 } RgssKey;
 
+/* Read the buttons now (keyboard scripts that replace Input.update). */
+void input_scan(void);
+/* Call once per drawn frame: reads them if the game hasn't since the last call. */
+void input_poll(void);
+
 /* Call once per frame (Input.update). */
 void input_update(void);
 

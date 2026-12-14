@@ -161,28 +161,6 @@ class Win32API
   SCREEN_W = 1920
   SCREEN_H = 1080
   HANDLE = 0x1000
-  # 3DS button bit (hidKeysHeld) => virtual-key codes it holds down. Defaults follow RPG Maker
-  # VX Ace's keyboard layout: A = Z/Enter, B = X/Esc, Y = Shift, X = A, ZL = S, ZR = D,
-  # L/R = PageUp/PageDown, START = Esc, SELECT = Ctrl.
-  PAD_VK = {
-    0 => [0x5A, 0x0D], 1 => [0x58, 0x1B], 2 => [0x11, 0xA2], 3 => [0x1B],
-    4 => [0x27], 5 => [0x25], 6 => [0x26], 7 => [0x28],
-    8 => [0x22], 9 => [0x21], 10 => [0x41], 11 => [0x10, 0xA0],
-    14 => [0x53], 15 => [0x44]
-  }
-  # One byte per virtual key, 0x80 while it's held, as GetKeyboardState reports them. Rebuilt only
-  # when the buttons change.
-  @@vk_bits = 0
-  @@vk_state = 0.chr * 256
-  def self.__keys(scan = false)
-    bits = Input.__hw_keys(scan)
-    return @@vk_state if bits == @@vk_bits
-    st = 0.chr * 256
-    PAD_VK.each { |bit, vks| vks.each { |vk| st.setbyte(vk, 0x80) } if (bits >> bit) & 1 == 1 }
-    @@vk_bits = bits
-    @@vk_state = st
-  end
-  def self.vk_down?(vk) = @@vk_state.getbyte(vk & 0xff) != 0
   def initialize(dll, func, *_)
     @dll = dll.to_s.downcase.sub(/\.dll\z/, '')
     @func = func.to_s.sub(/[AW]\z/, '')
@@ -192,7 +170,7 @@ class Win32API
                 CreateSolidBrush DeleteObject SendInput GetPrivateProfileString
                 WritePrivateProfileString GetKeyboardState SetKeyboardState GetKeyboardLayout
                 MapVirtualKeyEx MapVirtualKey ToUnicodeEx ToUnicode ToAscii ShowCursor
-                ScreenToClient GetCursorPos].include?(@func)
+                ScreenToClient GetCursorPos XInputGetState XInputSetState].include?(@func)
     __vxace_warn_once("Win32API #{dll}.#{func}") unless @known
   end
 
@@ -214,13 +192,17 @@ class Win32API
       1
     when 'GetKeyboardState'
       # (buf): 256 bytes, 0x80 per held key. Called once a frame by keyboard scripts.
-      state = Win32API.__keys(true)
+      # Which 3DS button is which key: source/controls.c.
       buf = a[0].is_a?(String) ? a[0] : DL.__buf(a[0].to_i)
-      VxAce3DS.__copy_bytes(buf, state) if buf
+      Input.__keyboard_state(buf, true) if buf
       1
     when 'GetAsyncKeyState', 'GetKeyState'
-      Win32API.__keys(false) if @func == 'GetAsyncKeyState'
-      Win32API.vk_down?(a[0].to_i) ? -32640 : 0  # 0x8080 as a signed SHORT: passes &0x8000, &0x80 and <0 checks
+      Input.__vk_down?(a[0].to_i) ? -32640 : 0  # 0x8080 as a signed SHORT: passes &0x8000, &0x80 and <0 checks
+    when 'XInputGetState'
+      # (pad number, XINPUT_STATE): 0, or 1167 for "not connected" unless the player chose a controller.
+      a[0] == 0 && a[1].is_a?(String) && Input.__xinput_state(a[1]) ? 0 : 1167
+    when 'XInputSetState'   # vibration
+      0
     when 'SetKeyboardState', 'ShowCursor'
       1
     when 'GetKeyboardLayout'

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ctlpanel.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "prof.h"
@@ -47,6 +48,7 @@ static Thread thread;
 static volatile bool running;
 static bool active;            /* between start and done/stop */
 static u64 t_start;            /* osGetTime() at start */
+static LightLock draw_lock;     /* held while something else owns the bottom screen */
 static u64 expected_ms;        /* 0 = no estimate yet */
 static char time_path[64];
 static int fast_frames;
@@ -144,7 +146,9 @@ static void thread_main(void* arg)
 	(void)arg;
 	while (running)
 	{
+		LightLock_Lock(&draw_lock);
 		draw(0);
+		LightLock_Unlock(&draw_lock);
 		svcSleepThread(200 * 1000000LL);
 	}
 }
@@ -160,17 +164,22 @@ void loadscreen_start(void)
 	consoleSetWindow(&banner, 0, 0, 40, 10);
 	consoleSetWindow(logc, 0, 10, 40, 20);
 
+	log_flush();
 	consoleSelect(&banner);
 	printf("\x1b[2J");
-	printf("\n Loading all the files into memory.\n");
-	printf(" This will take a while, go grab a\n");
-	printf(" snack or something.\n");
+	/* Short lines: the controls button is on the right. */
+	printf(" Loading all the files into\n");
+	printf(" memory. This will take a\n");
+	printf(" while, go grab a snack or\n");
+	printf(" something.\n");
 	consoleSelect(logc);
 	printf("\x1b[2J");
+	ctlpanel_draw_button();
 
 	u64 tid = 0;
 	APT_GetProgramID(&tid);
 	snprintf(time_path, sizeof(time_path), LOADTIME_DIR "/loadtime-%016llX.txt", tid);
+	LightLock_Init(&draw_lock);
 	expected_ms = 0;
 	FILE* f = fopen(time_path, "r");
 	if (f)
@@ -213,6 +222,10 @@ void loadscreen_frame(double script_ms)
 	u64 took = streak_start - t_start;
 	if (took < 1000) took = 1000;
 	draw(took);
+	fill(banner.frameBuffer, 0, 0, 232, TEXT_Y, COL_BG);
+	text(banner.frameBuffer, 0, 8, " Tap Controls to choose what", COL_TEXT);
+	text(banner.frameBuffer, 0, 18, " each button does.", COL_TEXT);
+	GSPGPU_FlushDataCache(banner.frameBuffer, 320 * 240 * sizeof(u16));
 	log_printf("Loading took %.1f s\n", took / 1000.0);
 #ifdef HAVE_MRUBY
 	ruby_loading_done();
@@ -224,6 +237,14 @@ void loadscreen_frame(double script_ms)
 
 	FILE* f = fopen(time_path, "w");
 	if (f) { fprintf(f, "%llu\n", (unsigned long long)took); fclose(f); }
+}
+
+void loadscreen_pause(bool on)
+{
+	static u64 since;
+	if (on) { LightLock_Lock(&draw_lock); since = osGetTime(); return; }
+	if (active) t_start += osGetTime() - since;   /* the pause isn't loading time */
+	LightLock_Unlock(&draw_lock);
 }
 
 void loadscreen_stop(void)

@@ -9,11 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ctlpanel.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "prof.h"
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
+#include "rgss/input.h"
 
 #define TOP_W 400
 #define TOP_H 240
@@ -466,6 +468,13 @@ bool graphics_update(void)
 	timing_log();
 	prof_frame();
 	frame_count++;
+	log_screen_update();
+	input_poll();
+	if (ctlpanel_update())   /* the game was paused: don't count that as a slow frame */
+	{
+		t_last_end = svcGetSystemTick();
+		prof_skip();
+	}
 	return true;
 }
 

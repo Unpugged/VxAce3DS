@@ -4,9 +4,9 @@
 
 | Piece | State |
 |---|---|
-| Skeleton (`source/`) | Builds with devkitPro (`C:\Modding\3ds\devkitPro`). Runs on a New 3DS with mruby 4.1.0: a real game (LonaRPG) boots to its main window, though input and background movement are still slow. See `../TEST_RESULTS.md`. |
+| Skeleton (`source/`) | Builds with devkitPro (`C:\Modding\3ds\devkitPro`). Runs on a New 3DS with mruby 4.1.0: a real game (LonaRPG) is playable: 17-24 FPS walking around. See `../TEST_RESULTS.md`. |
 | mruby | Built: `mrbc.exe` (host) and `libmruby.a` (3DS, 36 gems). One local patch, see `third_party/PATCHES.md`. |
-| Input (`rgss/input.c`) | Done: RGSS3 keys, press/trigger/repeat timing, dir4/dir8. See the mapping below. |
+| Input (`rgss/input.c`, `controls.c`, `ctlpanel.c`) | Done: RGSS3 keys, press/trigger/repeat timing, dir4/dir8, the keyboard and an Xbox controller as Windows games read them, and a touch-screen panel to remap all of it. See below. |
 | Graphics (`rgss/graphics.c`, `sprite.c`, `bitmap.c`) | The game frame renders off-screen and is scaled onto the top screen, from a z-sorted draw list. Done: `Bitmap` (PNG/JPG/BMP, tiles over 512 px, CPU pixel ops), `Sprite`, `Viewport`, blend modes, color/flash, freeze/transition. The test scene runs at 60 fps. |
 | Data (`rgss/marshal.c`, `table.c`, `io.c`, `source/ruby/20_rpg.rb`) | `Marshal` load/dump (byte-identical to MRI on the test data), `Table`, `load_data`/`save_data`, `File`/`Dir`, `Zlib`, the `RPG` classes. |
 | mruby bindings (`rgss/ruby.c`, `source/ruby/*.rb`) | `Graphics`, `Input`, `msgbox`, `puts`/`print`/`p`, `Font`. The `.rb` files are compiled into the runtime with `mrbc` at build time. |
@@ -58,7 +58,22 @@ tools\ruby\bin\ruby.exe tools\make_test_data.rb    # Marshal test files, written
 powershell -File tools\make_test_images.ps1          # test images
 ```
 
-## Button mapping
+## Controls
+
+The **Controls** button in the corner of the bottom screen opens a panel over the whole screen (the game pauses until
+the X is tapped). The selected tab is the device the game sees:
+
+- **Keyboard:** a picture of a keyboard, with each key's 3DS buttons in yellow. *Numpad...* has the remaining keys.
+- **Xbox controller:** the same for a controller. Games that read XInput switch to their gamepad mode; games that only
+  use RGSS3's `Input` see RPG Maker's standard gamepad buttons.
+
+Tap a key, then press the 3DS button that should do it. A key can have several buttons, and a button several keys. The
+choices are saved for each game in `sdmc:/rpgcia/controls/<title id>.ini` (plain text; deleting it restores the defaults).
+
+`controls.c` holds the mapping and answers the game's questions (`GetKeyboardState`, `XInputGetState`, RGSS3 keys);
+`ctlpanel.c` draws the panel. `data/padart.bin` is the controller picture, drawn by `tools/make_pad_art.py`.
+
+Keyboard defaults:
 
 | 3DS | RGSS key | PC equivalent | Usual use |
 |---|---|---|---|
@@ -67,7 +82,8 @@ powershell -File tools\make_test_images.ps1          # test images
 | Y | `:A` (and `:SHIFT`) | Shift | Dash |
 | X | `:X` | A | Game-specific |
 | ZL / ZR | `:Y` / `:Z` | S / D | Game-specific |
-| L / R | `:L` / `:R` | Q / W | Page up / down |
+| L / R | `:L` / `:R` | Page Up / Page Down | Previous / next page |
+| SELECT | `:CTRL` | Ctrl | Game-specific |
 | D-pad, Circle Pad | Directions | Arrows | Move |
 
 ## Design

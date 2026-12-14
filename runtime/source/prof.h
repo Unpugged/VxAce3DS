@@ -23,6 +23,8 @@ void prof_loading_done(void);
 
 /* Call once per Graphics.update, when the frame is done. */
 void prof_frame(void);
+/* The time since the last frame was a pause, not a slow frame. */
+void prof_skip(void);
 
 /* Time a C call: t0 = prof_enter(); ...; prof_leave(PROF_x, t0, path_or_NULL). */
 uint64_t prof_enter(void);

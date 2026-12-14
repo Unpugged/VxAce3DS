@@ -16,7 +16,6 @@
 #include <string.h>
 
 #define STB_TRUETYPE_IMPLEMENTATION
-#define STBTT_STATIC
 #include "stb_truetype.h"
 
 #include "log.h"
@@ -411,6 +410,25 @@ static Style read_style(mrb_state* mrb, mrb_value bitmap)
 	return st;
 }
 
+/* A look-alike for symbols that Windows finds in its own fonts but a game's fonts rarely have.
+ * Games use them to name controller buttons: thick arrows, circled letters, half-filled circles. */
+static unsigned similar_char(unsigned cp)
+{
+	if (cp >= 0x24B6 && cp <= 0x24CF) return 'A' + (cp - 0x24B6);   /* circled capitals */
+	if (cp >= 0x24D0 && cp <= 0x24E9) return 'a' + (cp - 0x24D0);   /* circled small letters */
+	switch (cp)
+	{
+	case 0x2B05: case 0x2B60: case 0x1F844: case 0x25D0: return 0x2190;   /* left */
+	case 0x2B06: case 0x2B61: case 0x1F845: case 0x25D3: return 0x2191;   /* up */
+	case 0x27A1: case 0x2B95: case 0x2B62: case 0x1F846: case 0x25D1: return 0x2192;   /* right */
+	case 0x2B07: case 0x2B63: case 0x1F847: case 0x25D2: return 0x2193;   /* down */
+	case 0x25C9: return 0x25CE;                       /* fisheye -> double circle */
+	case 0x2715: case 0x2716: case 0x274C: return 0x00D7;   /* crosses */
+	case 0x2630: return 0x2261;                       /* three lines (its Menu button) */
+	}
+	return cp;
+}
+
 /* Lays out a string; free layout.glyphs afterwards. */
 static Layout layout_text(const Style* st, const char* s, size_t len)
 {
@@ -438,6 +456,11 @@ static Layout layout_text(const Style* st, const char* s, size_t len)
 		if (!g && fallback && fallback != main)
 		{
 			int fg = stbtt_FindGlyphIndex(&fallback->info, (int)cp);
+			if (fg) { f = fallback; g = fg; }
+		}
+		if (!g && fallback)
+		{
+			int fg = stbtt_FindGlyphIndex(&fallback->info, (int)similar_char(cp));
 			if (fg) { f = fallback; g = fg; }
 		}
 		float sc = face_scale(f, st->px);

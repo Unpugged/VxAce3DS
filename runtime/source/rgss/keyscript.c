@@ -61,17 +61,6 @@ static mrb_value k_same_code(mrb_state* mrb, mrb_value self)
 	return mrb_bool_value(a && b && same_irep(a, b));
 }
 
-/* VxAce3DS.__copy_bytes(dst, src): overwrite the start of dst with src, without resizing dst. */
-static mrb_value k_copy_bytes(mrb_state* mrb, mrb_value self)
-{
-	mrb_value dst, src;
-	mrb_get_args(mrb, "SS", &dst, &src);
-	mrb_str_modify(mrb, mrb_str_ptr(dst));
-	mrb_int n = RSTRING_LEN(dst) < RSTRING_LEN(src) ? RSTRING_LEN(dst) : RSTRING_LEN(src);
-	memcpy(RSTRING_PTR(dst), RSTRING_PTR(src), (size_t)n);
-	return dst;
-}
-
 /* VxAce3DS.__key_edges(state, triggered, pressed, released, repeated): the loop of the reference
  * Input.update in 60_compat.rb. False, with nothing changed, if the arrays aren't as expected. */
 static mrb_value k_key_edges(mrb_state* mrb, mrb_value self)
@@ -114,6 +103,5 @@ void rgss_init_keyscript(mrb_state* mrb)
 {
 	struct RClass* m = mrb_define_module(mrb, "VxAce3DS");
 	mrb_define_module_function(mrb, m, "__same_code", k_same_code, MRB_ARGS_REQ(4));
-	mrb_define_module_function(mrb, m, "__copy_bytes", k_copy_bytes, MRB_ARGS_REQ(2));
 	mrb_define_module_function(mrb, m, "__key_edges", k_key_edges, MRB_ARGS_REQ(5));
 }

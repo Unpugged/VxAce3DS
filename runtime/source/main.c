@@ -1,6 +1,7 @@
 #include <3ds.h>
 #include <stdio.h>
 
+#include "controls.h"
 #include "heap.h"
 #include "loadscreen.h"
 #include "log.h"
@@ -139,6 +140,8 @@ int main(int argc, char** argv)
 	char saves[256];
 	if (savepath_resolve(saves, sizeof(saves))) log_printf("Saves: %s\n", saves);
 	else log_printf("Warning: couldn't create save folder %s\n", saves);
+
+	controls_init();
 
 	boot_step("Starting graphics...");
 	bool ok = graphics_init();

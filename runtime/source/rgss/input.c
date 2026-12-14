@@ -1,29 +1,8 @@
 #include <3ds.h>
 #include <string.h>
 
+#include "controls.h"
 #include "rgss/input.h"
-
-/*
- * 3DS button -> RGSS key. On PC: C = Z/Enter (confirm), B = X/Esc (cancel, menu),
- * A = Shift (dash), X/Y/Z = A/S/D, L/R = Q/W (page up/down).
- * KEY_UP etc. cover both the D-pad and the Circle Pad.
- */
-static const struct { int key; u32 buttons; } KeyMap[] =
-{
-	{ RGSS_DOWN,  KEY_DOWN },
-	{ RGSS_LEFT,  KEY_LEFT },
-	{ RGSS_RIGHT, KEY_RIGHT },
-	{ RGSS_UP,    KEY_UP },
-	{ RGSS_C,     KEY_A },
-	{ RGSS_B,     KEY_B | KEY_START },
-	{ RGSS_A,     KEY_Y },
-	{ RGSS_SHIFT, KEY_Y },
-	{ RGSS_X,     KEY_X },
-	{ RGSS_Y,     KEY_ZL },
-	{ RGSS_Z,     KEY_ZR },
-	{ RGSS_L,     KEY_L },
-	{ RGSS_R,     KEY_R },
-};
 
 static const char* const KeyNames[RGSS_KEY_MAX] =
 {
@@ -41,19 +20,30 @@ static unsigned frame;
 
 static bool valid(int key) { return key > 0 && key < RGSS_KEY_MAX; }
 
-void input_update(void)
+static bool scanned;   /* since the last input_poll */
+
+void input_scan(void)
 {
 	hidScanInput();
-	u32 down = hidKeysHeld();
-	frame++;
+	controls_update();
+	scanned = true;
+}
 
-	bool now[RGSS_KEY_MAX] = { false };
-	for (size_t i = 0; i < sizeof(KeyMap) / sizeof(KeyMap[0]); i++)
-		if (down & KeyMap[i].buttons) now[KeyMap[i].key] = true;
+void input_poll(void)
+{
+	if (!scanned) input_scan();
+	scanned = false;
+}
+
+void input_update(void)
+{
+	input_scan();
+	u32 now = controls_rgss_keys();   /* which 3DS buttons are which keys: controls.c */
+	frame++;
 
 	for (int k = 1; k < RGSS_KEY_MAX; k++)
 	{
-		if (!now[k]) { held[k] = 0; continue; }
+		if (!(now & BIT(k))) { held[k] = 0; continue; }
 		if (held[k] == 0) pressed_at[k] = frame;
 		held[k]++;
 	}

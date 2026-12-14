@@ -296,6 +296,8 @@ void prof_frame(void)
 	t_last_frame = svcGetSystemTick();
 }
 
+void prof_skip(void) { t_last_frame = svcGetSystemTick(); }
+
 uint64_t prof_enter(void) { return svcGetSystemTick(); }
 
 void prof_leave(prof_cat cat, uint64_t t0, const char* what)

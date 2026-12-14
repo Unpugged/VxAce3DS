@@ -12,6 +12,7 @@
 #include <mruby/string.h>
 #include <mruby/variable.h>
 
+#include "controls.h"
 #include "log.h"
 #include "pagealloc.h"
 #include "rgss/binding.h"
@@ -145,21 +146,39 @@ static mrb_value i_press(mrb_state* mrb, mrb_value self) { return mrb_bool_value
 static mrb_value i_trigger(mrb_state* mrb, mrb_value self) { return mrb_bool_value(input_trigger(key_arg(mrb))); }
 static mrb_value i_repeat(mrb_state* mrb, mrb_value self) { return mrb_bool_value(input_repeat(key_arg(mrb))); }
 static mrb_value i_dir4(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(input_dir4()); }
-/* Raw 3DS buttons (low 16 bits of hidKeysHeld, Circle Pad folded into the D-pad), for the
- * Win32API keyboard emulation. Input.__hw_keys(true) also rescans, for games that replace
- * Input.update with their own GetKeyboardState loop. */
-static mrb_value i_hw_keys(mrb_state* mrb, mrb_value self)
+/* Input.__keyboard_state(buf, scan): overwrite the start of a String with the 256 key states that
+ * GetKeyboardState reports. scan also reads the buttons, for games that replace Input.update. */
+static mrb_value i_keyboard_state(mrb_state* mrb, mrb_value self)
 {
+	mrb_value buf;
 	mrb_bool scan = FALSE;
-	mrb_get_args(mrb, "|b", &scan);
-	if (scan) input_update();
-	u32 h = hidKeysHeld();
-	u32 v = h & 0xFFFF;
-	if (h & KEY_CPAD_RIGHT) v |= KEY_DRIGHT;
-	if (h & KEY_CPAD_LEFT) v |= KEY_DLEFT;
-	if (h & KEY_CPAD_UP) v |= KEY_DUP;
-	if (h & KEY_CPAD_DOWN) v |= KEY_DDOWN;
-	return mrb_fixnum_value((mrb_int)v);
+	mrb_get_args(mrb, "S|b", &buf, &scan);
+	if (scan) input_scan();
+	mrb_str_modify(mrb, mrb_str_ptr(buf));
+	mrb_int n = RSTRING_LEN(buf) < 256 ? RSTRING_LEN(buf) : 256;
+	memcpy(RSTRING_PTR(buf), controls_vk_state(), (size_t)n);
+	return buf;
+}
+
+/* Input.__vk_down?(code): is this Windows virtual key down? */
+static mrb_value i_vk_down(mrb_state* mrb, mrb_value self)
+{
+	mrb_int vk;
+	mrb_get_args(mrb, "i", &vk);
+	return mrb_bool_value(controls_vk_state()[vk & 0xFF] != 0);
+}
+
+/* Input.__xinput_state(buf): fill in an XINPUT_STATE. False if the player didn't pick a controller. */
+static mrb_value i_xinput_state(mrb_state* mrb, mrb_value self)
+{
+	mrb_value buf;
+	u8 state[16];
+	mrb_get_args(mrb, "S", &buf);
+	if (!controls_xinput_state(state)) return mrb_false_value();
+	mrb_str_modify(mrb, mrb_str_ptr(buf));
+	mrb_int n = RSTRING_LEN(buf) < 16 ? RSTRING_LEN(buf) : 16;
+	memcpy(RSTRING_PTR(buf), state, (size_t)n);
+	return mrb_true_value();
 }
 static mrb_value i_dir8(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(input_dir8()); }
 
@@ -249,7 +268,9 @@ static void define_bindings(mrb_state* mrb)
 	mrb_define_module_function(mrb, in, "repeat?", i_repeat, MRB_ARGS_REQ(1));
 	mrb_define_module_function(mrb, in, "dir4", i_dir4, MRB_ARGS_NONE());
 	mrb_define_module_function(mrb, in, "dir8", i_dir8, MRB_ARGS_NONE());
-	mrb_define_module_function(mrb, in, "__hw_keys", i_hw_keys, MRB_ARGS_OPT(1));
+	mrb_define_module_function(mrb, in, "__keyboard_state", i_keyboard_state, MRB_ARGS_ARG(1, 1));
+	mrb_define_module_function(mrb, in, "__vk_down?", i_vk_down, MRB_ARGS_REQ(1));
+	mrb_define_module_function(mrb, in, "__xinput_state", i_xinput_state, MRB_ARGS_REQ(1));
 	/* In RGSS3 the key constants are Symbols: Input::C == :C. */
 	for (int k = 1; k < RGSS_KEY_MAX; k++)
 	{

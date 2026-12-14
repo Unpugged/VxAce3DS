@@ -311,6 +311,17 @@ static uint8_t* load_image(const char* path, int* w, int* h)
 		if (!px && image_maybe_oom() && bitmap_reclaim(0))
 			px = stbi_load(path, w, h, &n, 4);
 	}
+	/* One bad read shouldn't end the game. Azahar sometimes loses half of a file's position (see
+	 * File#read in io.c); holding the file open makes the next open use another record. */
+	if (!px && !image_maybe_oom())
+	{
+		const char* why = stbi_failure_reason();
+		FILE* hold = fopen(path, "rb");
+		image_clear_reason();
+		px = stbi_load(path, w, h, &n, 4);
+		if (hold) fclose(hold);
+		log_printf("Couldn't read %s (%s); tried again: %s\n", path, why, px ? "worked" : "failed too");
+	}
 	return px;
 }
 
