@@ -67,6 +67,7 @@ What it changes, besides the `command.rb` fix above:
   (`mrb_vxace_live_bytes`, set by the runtime) grow by 8 MB. A failed allocation in mid-sweep now also tries a full
   collection before giving up.
 - `src/vm.c`: the load profiler's hook (see below).
+- `src/vm.c`, `src/class.c`, `src/gc.c`, `include/`: cheaper method calls (see below).
 
 ### `src/vm.c`: load profiler hook
 
@@ -74,3 +75,22 @@ The runtime's profiler (`source/prof.c`) has to see which Ruby line is running d
 thread can't read the VM's state safely while it runs, so it sets the global `mrb_vxace_prof_pending` instead. At
 the next method call (`L_SENDB_SYM`), the VM calls `mrb_vxace_prof_cb(mrb)`, which walks the call stack on the
 VM's own thread. The check is one predicted-false branch on a volatile int.
+
+### Cheaper method calls
+
+A game makes ~14,000 method calls per frame, and calling, looking up and returning was about 45% of the CPU time.
+
+- `L_SENDB_SYM` first tries a short route: fewer than 15 plain arguments, a block that is already a proc, and a method
+  found in the method cache. Anything else, and every error, goes to `L_SEND_FULL`, upstream's code, which starts over.
+- `attr_reader` and `attr_writer` methods run without a call frame. So do C functions marked `MRB_MT_LEAF` (`size`,
+  `empty?`, `nil?`, `!`, `freeze`), which read only `self`. Only mark functions that take no arguments, can't raise
+  and call nothing back. A game that redefines one of them gets its own version, since the mark belongs to the method entry.
+- `!=` on numbers, symbols, `nil`, `true` and `false` is answered directly (upstream: a call to `!=`, and
+  often one to `==`). A redefined `==` on `nil`, `true` or `false` is still used.
+- `OP_ENTER`, plain returns and `yield` have short routes for methods and blocks with only required arguments.
+- Objects backed by C data (`Sprite`, `Window`, `Time`...) keep instance variables in object shapes like other objects.
+- `mrb_callinfo` is 32 bytes on 32-bit targets, so finding a frame is a shift. **This changes a public struct: after editing
+  mruby's headers, delete the old `.o`/`.a` files under `mruby/build`, or objects with different layouts get linked together.**
+
+`source/ruby/05_collections.rb` belongs with this: Array and Hash iterators that upstream only has in Enumerable, where
+every element costs a temporary array.
