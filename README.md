@@ -5,7 +5,7 @@ Converts RPG Maker VX Ace games to New 3DS CIAs. It has two halves:
 | Part | Language | Status |
 |---|---|---|
 | **PC converter** (`src/`): reads a game and reports what the runtime needs for it | C# / .NET 9 | Works. RpgPug does the packaging. |
-| **3DS runtime** (`runtime/`): an RGSS3 reimplementation that runs the game's Ruby scripts | C / C++ (devkitPro) | First stable build: boots a real game to its main window on a New 3DS, but still slow. See [runtime/README.md](runtime/README.md) and [TEST_RESULTS.md](TEST_RESULTS.md) |
+| **3DS runtime** (`runtime/`): an RGSS3 reimplementation that runs the game's Ruby scripts | C / C++ (devkitPro) | Third stable build: LonaRPG plays on a New 3DS at close to full speed, slower in crowded areas. See [runtime/README.md](runtime/README.md) and [TEST_RESULTS.md](TEST_RESULTS.md) |
 
 [RpgPug](https://github.com/Unpugged/RpgPug) packages games with this runtime as CIAs (icon, banner, title ID, save
 folder, makerom), and includes this repo as a submodule. Clone RpgPug rather than this repo on its own: the analyzer
