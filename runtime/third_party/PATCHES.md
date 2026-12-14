@@ -57,8 +57,8 @@ What it changes, besides the `command.rb` fix above:
 - `src/symbol.c`: the symbol hash table grows with the number of symbols and stores full links. Upstream has 256 fixed
   buckets and 8-bit links, and scans the whole table when a link doesn't fit, so every name lookup slowed down as a
   game created symbols (45x at 40,000 symbols on PC). Worth reporting to mruby.
-- `src/class.c`, `include/mruby.h`, `include/mruby/internal.h`: make large lookup caches usable. The method and
-  instance-variable caches hash with the high bits of a product, so 4096 entries fill evenly, and `cache_mids` (a small
+- `src/class.c`, `include/mruby.h`, `include/mruby/internal.h`: make large lookup caches usable. The method
+  cache hashes with the high bits of a product, so 4096 entries fill evenly, and `cache_mids` (a small
   bit set of cached method names) lets `def` skip scanning the cache for a name it can't hold. The sizes are set in
   `mruby_config/3ds.rb` and repeated in the Makefile's `MRUBY_DEFINES`; they change `mrb_state`, so both must match.
 - `src/gc.c`: collections without long stops. When free object slots run out, upstream runs a full collection first,
@@ -94,5 +94,20 @@ A game makes ~14,000 method calls per frame, and calling, looking up and returni
 - `mrb_callinfo` is 32 bytes on 32-bit targets, so finding a frame is a shift. **This changes a public struct: after editing
   mruby's headers, delete the old `.o`/`.a` files under `mruby/build`, or objects with different layouts get linked together.**
 
-`source/ruby/05_collections.rb` belongs with this: Array and Hash iterators that upstream only has in Enumerable, where
+- `L_SEND_PLAIN`: the commonest call (a public Ruby method, found in the cache, no block) skips the checks the others need.
+  `mrb_cache_entry.plain` marks such methods.
+
+### Other interpreter shortcuts
+
+- `src/variable.c`, `mrb_iv_shape_index` in `internal.h`: an object shape with more than 4 variables gets its own small hash
+  table once it has been searched 32 times. It replaces upstream's shared instance-variable cache (`MRB_IV_CACHE_SIZE`),
+  which had to be checked and refilled for every object layout.
+- `gv_cache` (`src/variable.c`, `OP_GETGV`): remembers where a global variable's value is. Emptied when a global is created,
+  removed or made virtual.
+- `frozen_lit` (`src/vm.c`): `"text".freeze` gives the same frozen String each time instead of a new one, as CRuby has done
+  since 2.1. Game scripts call it ~300 times per frame. A redefined `String#freeze` is respected.
+- `method_epoch` goes up whenever a cached method may have changed, so anything that depends on a method can check one number.
+- `mrb_vm_forget_irep` drops what is cached for a piece of bytecode when it's freed, since another may get its address.
+
+`source/ruby/05_collections.rb` belongs with the method calls above: Array and Hash iterators that upstream only has in Enumerable, where
 every element costs a temporary array.

@@ -1,5 +1,5 @@
 diff --git a/include/mruby.h b/include/mruby.h
-index 6c5f660..a4d82f0 100644
+index 6c5f660..07a94f5 100644
 --- a/include/mruby.h
 +++ b/include/mruby.h
 @@ -187,6 +187,9 @@ typedef struct {
@@ -12,7 +12,65 @@ index 6c5f660..a4d82f0 100644
  } mrb_callinfo;
  
  enum mrb_fiber_state {
-@@ -391,6 +394,9 @@ struct mrb_state {
+@@ -241,14 +244,6 @@ mrb_static_assert_powerof2(MRB_METHOD_CACHE_SIZE);
+ # define MRB_METHOD_CACHE_SIZE (1<<8)
+ #endif
+ 
+-#ifdef MRB_IV_CACHE_SIZE
+-# undef MRB_NO_IV_CACHE
+-mrb_static_assert_powerof2(MRB_IV_CACHE_SIZE);
+-#else
+-/* default instance-variable (object shape) index cache size: 256 */
+-# define MRB_IV_CACHE_SIZE (1<<8)
+-#endif
+-
+ /**
+  * Function pointer type for a function callable by mruby.
+  *
+@@ -274,17 +269,8 @@ struct mrb_cache_entry {
+   struct RClass *c, *c0;
+   mrb_sym mid;
+   mrb_method_t m;
+-};
+-#endif
+-
+-#ifndef MRB_NO_IV_CACHE
+-/* Caches the (object shape, IV symbol) -> value-slot index lookup so a shaped
+-   instance-variable access is O(1). Shapes live for the whole mrb_state, so a
+-   shape pointer is a stable key; the cache is per-state, hence multi-state safe. */
+-struct mrb_iv_cache_entry {
+-  struct mrb_iv_shape *shape;
+-  mrb_sym sym;
+-  int idx;
++  /* VxAce3DS: a public method written in Ruby, called directly (no alias, no special meaning) */
++  uint32_t plain;
+ };
+ #endif
+ 
+@@ -305,6 +291,22 @@ struct mrb_const_cache_entry {
+ };
+ #endif
+ 
++/* VxAce3DS: where a global variable's value is (variable.c) */
++#define MRB_GV_CACHE_SIZE 256
++struct mrb_gv_cache_entry {
++  mrb_sym sym;
++  mrb_value *slot;
++};
++
++/* VxAce3DS: the object that "text".freeze gives each time it runs (vm.c) */
++#define MRB_FROZEN_LIT_SIZE 512
++struct mrb_frozen_lit {
++  const struct mrb_irep *irep;
++  uint32_t pool;
++  uint32_t epoch;
++  mrb_value value;
++};
++
+ struct mrb_jmpbuf;
+ 
+ typedef void (*mrb_atexit_func)(mrb_state*);
+@@ -391,11 +393,13 @@ struct mrb_state {
  
  #ifndef MRB_NO_METHOD_CACHE
    struct mrb_cache_entry cache[MRB_METHOD_CACHE_SIZE];
@@ -20,8 +78,16 @@ index 6c5f660..a4d82f0 100644
 +     Lets a method definition skip scanning a large cache for a name it can't hold. */
 +  uint32_t cache_mids[64];
  #endif
+-
+-#ifndef MRB_NO_IV_CACHE
+-  struct mrb_iv_cache_entry iv_cache[MRB_IV_CACHE_SIZE];
+-#endif
++  uint32_t method_epoch;                  /* VxAce3DS: changes whenever a cached method may have */
++  struct mrb_gv_cache_entry gv_cache[MRB_GV_CACHE_SIZE];
++  struct mrb_frozen_lit frozen_lit[MRB_FROZEN_LIT_SIZE];
  
- #ifndef MRB_NO_IV_CACHE
+ #ifndef MRB_NO_CONST_CACHE
+   struct mrb_const_cache_entry const_cache[MRB_CONST_CACHE_SIZE];
 diff --git a/include/mruby/class.h b/include/mruby/class.h
 index 33c0b90..59cdd5e 100644
 --- a/include/mruby/class.h
@@ -37,7 +103,7 @@ index 33c0b90..59cdd5e 100644
  /* ROM table entry: 3rd param is MRB_ARGS_*() optionally OR'd with MRB_MT_PRIVATE. */
  #define MRB_MT_ENTRY(fn, sym, flags) \
 diff --git a/include/mruby/internal.h b/include/mruby/internal.h
-index d61f580..c219fa9 100644
+index d61f580..6b54c08 100644
 --- a/include/mruby/internal.h
 +++ b/include/mruby/internal.h
 @@ -38,6 +38,7 @@ void mrb_ci_svar_set(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, st
@@ -57,18 +123,76 @@ index d61f580..c219fa9 100644
   * RHash, etc. keep a traditional iv_tbl. Defined here (not variable.c) so
   * the VM can inline the shaped fast path of OP_GETIV/OP_SETIV.
   */
-@@ -718,7 +719,8 @@ mrb_shape_lookup(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
-   if (shape->count > MRB_SHAPE_CACHE_MIN_IVS) {
-     /* Per-state (shape,sym)->idx cache: the O(n) parent-chain walk becomes O(1)
-        on a hit. Shapes live until mrb_close, so the pointer is a stable key. */
+@@ -694,55 +695,54 @@ typedef struct mrb_iv_shape {
+   struct mrb_iv_shape *sibling;   /* next child of same parent */
+   mrb_sym edge;                   /* IV sym added from parent */
+   uint16_t count;                 /* number of IV slots */
++  uint16_t uses;                  /* lookups before `index` was made */
++  struct mrb_iv_shape_index *index;
+ } mrb_iv_shape;
+ 
++/* VxAce3DS: hash index of a shape's names, made once the shape has seen some use. Upstream caches
++   (shape, name) pairs in one table for all shapes and walks the parent chain on a miss; a game whose
++   objects set ~100 instance variables in many different orders overflows it all the time. */
++typedef struct mrb_iv_shape_index {
++  uint8_t slot[256];              /* 1 + value index, by hashed name, linear probing; 0 = empty */
++  mrb_sym syms[1];                /* names by value index; shape->count elements */
++} mrb_iv_shape_index;
++
+ /* Per-object shaped IV storage (allocated via struct hack) */
+ typedef struct mrb_shaped_iv {
+   mrb_iv_shape *shape;
+   mrb_value values[1];  /* shape->count elements */
+ } mrb_shaped_iv;
+ 
+-/* Below this many IVs the parent-chain walk (a few register ops on hot,
+-   recently-allocated shape nodes) beats a cache probe (hash + a load from the
+-   multi-KB per-state cache). Only deeper objects use the index cache. */
+-#define MRB_SHAPE_CACHE_MIN_IVS 12
++#define mrb_shape_hash(sym) ((uint32_t)(sym) * 2654435761u >> 24)
++int mrb_shape_lookup_walk(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym);
+ 
+ /*
+- * Look up sym in shape by walking the parent chain.
++ * Look up sym in shape.
+  * Returns the value index (0-based), or -1 if not found.
+  */
+ static inline int
+ mrb_shape_lookup(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
+ {
+-#ifndef MRB_NO_IV_CACHE
+-  if (shape->count > MRB_SHAPE_CACHE_MIN_IVS) {
+-    /* Per-state (shape,sym)->idx cache: the O(n) parent-chain walk becomes O(1)
+-       on a hit. Shapes live until mrb_close, so the pointer is a stable key. */
 -    uintptr_t h = (((uintptr_t)shape >> 4) ^ ((uintptr_t)sym * 2654435761u)) & (MRB_IV_CACHE_SIZE - 1);
-+    /* VxAce3DS: multiply last and keep the high bits, so a large cache gets evenly used. */
-+    uint32_t h = ((((uint32_t)((uintptr_t)shape >> 3) * 31u) ^ (uint32_t)sym) * 2654435761u >> 12) & (MRB_IV_CACHE_SIZE - 1);
-     struct mrb_iv_cache_entry *e = &mrb->iv_cache[h];
-     if (e->shape == shape && e->sym == sym) {
-       return e->idx;
-@@ -743,6 +745,17 @@ mrb_shape_lookup(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
-   return -1;
+-    struct mrb_iv_cache_entry *e = &mrb->iv_cache[h];
+-    if (e->shape == shape && e->sym == sym) {
+-      return e->idx;
+-    }
+-    mrb_iv_shape *s = shape;
+-    int idx = -1;
+-    while (s->count > 0) {
+-      if (s->edge == sym) { idx = s->count - 1; break; }
+-      s = s->parent;
+-    }
+-    e->shape = shape;
+-    e->sym = sym;
+-    e->idx = idx;
+-    return idx;
+-  }
+-#endif
+-  mrb_iv_shape *s = shape;
+-  while (s->count > 0) {
+-    if (s->edge == sym) return s->count - 1;
+-    s = s->parent;
++  const mrb_iv_shape_index *ix = shape->index;
++
++  if (mrb_unlikely(!ix)) return mrb_shape_lookup_walk(mrb, shape, sym);
++  for (uint32_t h = mrb_shape_hash(sym);; h = (h + 1) & 255) {
++    int i = (int)ix->slot[h] - 1;
++    if (i < 0 || ix->syms[i] == sym) return i;
+   }
+-  return -1;
  }
  
 +#ifndef MRB_NO_METHOD_CACHE
@@ -957,7 +1081,7 @@ index cd5f9c3..52ae58f 100644
    MRB_MT_ENTRY(mrb_ary_unshift_m,    MRB_SYM(unshift),         MRB_ARGS_ANY()),                    /* 15.2.12.5.30 */
    MRB_MT_ENTRY(mrb_ary_to_a,         MRB_SYM(to_a),            MRB_ARGS_NONE()),
 diff --git a/src/class.c b/src/class.c
-index 38554ad..4c6f711 100644
+index 38554ad..f2aa495 100644
 --- a/src/class.c
 +++ b/src/class.c
 @@ -1067,9 +1067,11 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
@@ -975,16 +1099,20 @@ index 38554ad..4c6f711 100644
      MRB_SET_VISIBILITY_FLAGS(flags, MRB_METHOD_PRIVATE_FL);
    }
    else if ((flags & MT_VMASK) == MT_VDEFAULT) {
-@@ -2828,6 +2830,7 @@ mrb_method_cache_clear(mrb_state *mrb)
+@@ -2828,6 +2830,8 @@ mrb_method_cache_clear(mrb_state *mrb)
    for (int i=0; i<MRB_METHOD_CACHE_SIZE; i++) {
      mrb->cache[i] = ce_zero;
    }
 +  memset(mrb->cache_mids, 0, sizeof(mrb->cache_mids));
++  mrb->method_epoch++;
  }
  
  /* clear method cache for a class */
-@@ -2841,11 +2844,18 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
+@@ -2839,16 +2843,25 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
+   for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
+     if (mc->c == c || mc->c0 == c) mc->c = NULL;
    }
++  mrb->method_epoch++;
  }
  
 +/* VxAce3DS: position of a method name in mrb->cache_mids */
@@ -1002,7 +1130,11 @@ index 38554ad..4c6f711 100644
    for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
      if (mc->mid == id) mc->c = NULL;
    }
-@@ -2974,8 +2984,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
++  mrb->method_epoch++;
+ }
+ #endif // MRB_NO_METHOD_CACHE
+ 
+@@ -2974,8 +2987,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
    mrb_method_t m;
  #ifndef MRB_NO_METHOD_CACHE
    struct RClass *oc = c;
@@ -1013,15 +1145,17 @@ index 38554ad..4c6f711 100644
  
    /* check way 0 */
    if (mc->c == c && mc->mid == mid) {
-@@ -3008,6 +3018,7 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
+@@ -3008,6 +3021,9 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
          mc->c0 = c;
          mc->mid = mid;
          mc->m = m;
++        mc->plain = !(flags & (MRB_METHOD_FUNC_FL|MRB_METHOD_VISIBILITY_MASK)) && ptr.proc != &mrb_neq_proc &&
++                    !(ptr.proc->flags & (MRB_PROC_CFUNC_FL|MRB_PROC_ALIAS)) && ptr.proc->body.irep;
 +        mrb->cache_mids[mc_mid_word(mid)] |= mc_mid_bit(mid);
  #endif
          return m;
        }
-@@ -3495,7 +3506,9 @@ mrb_class_name(mrb_state *mrb, struct RClass* c)
+@@ -3495,7 +3511,9 @@ mrb_class_name(mrb_state *mrb, struct RClass* c)
    if (c == NULL) return NULL;
  
    mrb_value name = class_name_str(mrb, c);
@@ -1032,7 +1166,7 @@ index 38554ad..4c6f711 100644
  }
  
  /*
-@@ -4647,7 +4660,7 @@ static const mrb_irep neq_irep = {
+@@ -4647,7 +4665,7 @@ static const mrb_irep neq_irep = {
  };
  
  mrb_alignas(8)
@@ -1041,7 +1175,7 @@ index 38554ad..4c6f711 100644
    NULL, MRB_TT_PROC, MRB_GC_RED, MRB_OBJ_IS_FROZEN, MRB_PROC_SCOPE | MRB_PROC_STRICT,
    { &neq_irep }, NULL, { NULL }
  };
-@@ -4655,7 +4668,7 @@ static const struct RProc neq_proc = {
+@@ -4655,7 +4673,7 @@ static const struct RProc neq_proc = {
  /* ---------------------------*/
  static const mrb_mt_entry bob_rom_entries[] = {
    MRB_MT_ENTRY(mrb_obj_equal_m,       MRB_OPSYM(eq),                       MRB_ARGS_REQ(1)),                                   /* 15.3.1.3.1  */
@@ -1050,7 +1184,7 @@ index 38554ad..4c6f711 100644
    MRB_MT_ENTRY(mrb_obj_id_m,          MRB_SYM(__id__),                     MRB_ARGS_NONE()),                                   /* 15.3.1.3.4  */
    MRB_MT_ENTRY(mrb_f_send,            MRB_SYM(__send__),                   MRB_ARGS_REQ(1)|MRB_ARGS_REST()|MRB_ARGS_BLOCK()),  /* 15.3.1.3.5  */
    MRB_MT_ENTRY(mrb_obj_equal_m,       MRB_SYM_Q(equal),                    MRB_ARGS_REQ(1)),                                   /* 15.3.1.3.11 */
-@@ -4747,7 +4760,7 @@ mrb_init_class(mrb_state *mrb)
+@@ -4747,7 +4765,7 @@ mrb_init_class(mrb_state *mrb)
    MRB_MT_INIT_ROM(mrb, bob, bob_rom_entries);
  
    mrb_method_t m;
@@ -1659,6 +1793,26 @@ index ec90d9a..26d67d4 100644
    MRB_MT_ENTRY(nil_to_s,    MRB_SYM(to_s),  MRB_ARGS_NONE()),  /* 15.2.4.3.5  */
    MRB_MT_ENTRY(nil_inspect, MRB_SYM(inspect), MRB_ARGS_NONE()),
    MRB_MT_ENTRY(nil_match,   MRB_OPSYM(match), MRB_ARGS_REQ(1)),
+diff --git a/src/state.c b/src/state.c
+index ca3e683..1f2da81 100644
+--- a/src/state.c
++++ b/src/state.c
+@@ -22,6 +22,7 @@ void mrb_gc_destroy(mrb_state*, mrb_gc *gc);
+ 
+ int mrb_core_init_protect(mrb_state *mrb, void (*body)(mrb_state*, void*), void *opaque);
+ 
++void mrb_vm_forget_irep(mrb_state*, const mrb_irep*);
+ void mrb_init_shape(mrb_state*);
+ void mrb_free_shape(mrb_state*);
+ 
+@@ -144,6 +145,7 @@ mrb_irep_free(mrb_state *mrb, mrb_irep *irep)
+   mrb_bool consolidated;
+ 
+   if (irep->flags & MRB_IREP_NO_FREE) return;
++  mrb_vm_forget_irep(mrb, irep);
+   consolidated = (irep->flags & MRB_IREP_CONSOLIDATED) != 0;
+   if (!(irep->flags & MRB_ISEQ_NO_FREE))
+     mrb_free(mrb, (void*)irep->iseq);
 diff --git a/src/string.c b/src/string.c
 index 4074216..1e0b327 100644
 --- a/src/string.c
@@ -1951,8 +2105,141 @@ index c8428d8..7d10d69 100644
      mrb_free(mrb, mrb->symhash);
      mrb->symhash = NULL;
    }
+diff --git a/src/variable.c b/src/variable.c
+index 84ddc88..55ead31 100644
+--- a/src/variable.c
++++ b/src/variable.c
+@@ -246,6 +246,32 @@ iv_free(mrb_state *mrb, iv_tbl *t)
+  * fast path; the tree construction and the slow paths stay here.
+  */
+ 
++/* VxAce3DS: lookup in a shape without an index: walk the parent chain, and make the index once it pays off */
++int
++mrb_shape_lookup_walk(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
++{
++  mrb_static_assert(MRB_SHAPE_MAX_IVS < 255);
++  if (shape->count > 4 && ++shape->uses >= 32) {
++    size_t size = offsetof(mrb_iv_shape_index, syms) + sizeof(mrb_sym) * shape->count;
++    mrb_iv_shape_index *ix = (mrb_iv_shape_index*)mrb_malloc_simple(mrb, size);
++    shape->uses = 0;
++    if (ix) {
++      memset(ix->slot, 0, sizeof(ix->slot));
++      for (mrb_iv_shape *s = shape; s->count > 0; s = s->parent) {
++        uint32_t h = mrb_shape_hash(s->edge);
++        while (ix->slot[h]) h = (h + 1) & 255;
++        ix->slot[h] = (uint8_t)s->count;
++        ix->syms[s->count - 1] = s->edge;
++      }
++      shape->index = ix;
++    }
++  }
++  for (mrb_iv_shape *s = shape; s->count > 0; s = s->parent) {
++    if (s->edge == sym) return s->count - 1;
++  }
++  return -1;
++}
++
+ /* Create the empty root shape */
+ static mrb_iv_shape*
+ shape_root(mrb_state *mrb)
+@@ -280,6 +306,8 @@ shape_transition(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
+   child->sibling = shape->children;
+   child->edge = sym;
+   child->count = shape->count + 1;
++  child->uses = 0;
++  child->index = NULL;
+   shape->children = child;
+   return child;
+ }
+@@ -294,6 +322,7 @@ shape_free_tree(mrb_state *mrb, mrb_iv_shape *shape)
+     shape_free_tree(mrb, c);
+     c = next;
+   }
++  mrb_free(mrb, shape->index);
+   mrb_free(mrb, shape);
+ }
+ 
+@@ -498,6 +527,16 @@ void
+ mrb_gc_mark_gv(mrb_state *mrb)
+ {
+   mark_tbl(mrb, mrb->globals);
++  for (int i = 0; i < MRB_FROZEN_LIT_SIZE; i++) {
++    if (mrb->frozen_lit[i].irep) mrb_gc_mark_value(mrb, mrb->frozen_lit[i].value);
++  }
++}
++
++/* VxAce3DS: forget where globals are; the table's entries have moved */
++static void
++mrb_gv_cache_clear(mrb_state *mrb)
++{
++  memset(mrb->gv_cache, 0, sizeof(mrb->gv_cache));
+ }
+ 
+ void
+@@ -506,6 +545,7 @@ mrb_gc_free_gv(mrb_state *mrb)
+   if (mrb->globals) {
+     iv_free(mrb, mrb->globals);
+     mrb->globals = NULL;
++    mrb_gv_cache_clear(mrb);
+   }
+ }
+ 
+@@ -1646,6 +1686,7 @@ mrb_gv_define_virtual(mrb_state *mrb, mrb_sym sym, mrb_value (*get)(mrb_state*),
+     mrb->globals = iv_new(mrb);
+   }
+   iv_put(mrb, mrb->globals, sym, mrb_obj_value(d));
++  mrb_gv_cache_clear(mrb);
+ }
+ 
+ /*
+@@ -1663,10 +1704,15 @@ MRB_API mrb_value
+ mrb_gv_get(mrb_state *mrb, mrb_sym sym)
+ {
+   mrb_value v;
++  struct mrb_gv_cache_entry *e = &mrb->gv_cache[sym & (MRB_GV_CACHE_SIZE-1)];
+ 
+-  if (iv_get(mrb, mrb->globals, sym, &v)) {
++  if (e->slot && e->sym == sym) return *e->slot;
++  int pos = iv_get(mrb, mrb->globals, sym, &v);
++  if (pos) {
+     const struct gv_virtual *vt = gv_virtual_check(v);
+     if (vt) return vt->get(mrb);
++    e->sym = sym;
++    e->slot = &mrb->globals->ptr[pos-1];
+     return v;
+   }
+   return mrb_nil_value();
+@@ -1702,6 +1748,7 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
+     return NULL;
+   }
+   iv_put(mrb, t, sym, val);
++  mrb_gv_cache_clear(mrb);
+   return NULL;
+ }
+ 
+@@ -1718,6 +1765,12 @@ gv_put(mrb_state *mrb, iv_tbl *t, mrb_sym sym, mrb_value val)
+ MRB_API void
+ mrb_gv_set(mrb_state *mrb, mrb_sym sym, mrb_value v)
+ {
++  struct mrb_gv_cache_entry *e = &mrb->gv_cache[sym & (MRB_GV_CACHE_SIZE-1)];
++
++  if (e->slot && e->sym == sym) {
++    *e->slot = v;
++    return;
++  }
+   if (!mrb->globals) {
+     mrb->globals = iv_new(mrb);
+   }
+@@ -1738,6 +1791,7 @@ MRB_API void
+ mrb_gv_remove(mrb_state *mrb, mrb_sym sym)
+ {
+   iv_del(mrb, mrb->globals, sym, NULL);
++  mrb_gv_cache_clear(mrb);
+ }
+ 
+ static int
 diff --git a/src/vm.c b/src/vm.c
-index c1faed2..f726f9b 100644
+index c1faed2..69aae80 100644
 --- a/src/vm.c
 +++ b/src/vm.c
 @@ -21,6 +21,11 @@
@@ -1967,15 +2254,82 @@ index c1faed2..f726f9b 100644
  #ifdef MRB_NO_STDIO
  #if defined(__cplusplus)
  extern "C" {
-@@ -3087,6 +3092,7 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
+@@ -3046,6 +3051,49 @@ vm_call_proc(mrb_state *mrb, const struct RProc *p, mrb_int nargs,
+ #define VM_SET_FLOAT_VALUE(r,f) SET_FLOAT_VALUE(mrb,r,f)
+ #endif
+ 
++/* VxAce3DS: the frozen String for `"text".freeze`, or undef if String#freeze isn't the built-in one.
++   As in later CRuby versions, the same code gives the same object each time, instead of a new one. */
++#define FROZEN_LIT(mrb, irep, b) (&(mrb)->frozen_lit[(((uint32_t)(uintptr_t)(irep) >> 3) * 31u + (b)) * 2654435761u >> 23])
++mrb_static_assert(MRB_FROZEN_LIT_SIZE == 512);
++
++static mrb_value
++frozen_literal(mrb_state *mrb, const mrb_irep *irep, uint32_t b)
++{
++  struct mrb_frozen_lit *e = FROZEN_LIT(mrb, irep, b);
++
++  if (mrb_likely(e->irep == irep && e->pool == b && e->epoch == mrb->method_epoch)) return e->value;
++  int ai = mrb_gc_arena_save(mrb);
++  mrb_int len = irep->pool[b].tt >> 2;
++  mrb_value s = (irep->pool[b].tt & IREP_TT_SFLAG) ? mrb_str_new_static(mrb, irep->pool[b].u.str, len)
++                                                   : mrb_str_new(mrb, irep->pool[b].u.str, len);
++  if (mrb_func_basic_p(mrb, s, MRB_SYM(freeze), mrb_obj_freeze)) {
++    mrb_obj_freeze(mrb, s);
++    e->irep = irep;
++    e->pool = b;
++    e->epoch = mrb->method_epoch;
++    e->value = s;
++  }
++  else {
++    s = mrb_undef_value();
++  }
++  mrb_gc_arena_restore(mrb, ai);
++  return s;
++}
++
++/* VxAce3DS: an irep is being freed, and another may get its address: drop what is cached by it */
++void
++mrb_vm_forget_irep(mrb_state *mrb, const mrb_irep *irep)
++{
++  for (int i = 0; i < irep->slen; i++) {
++    uint32_t h = mrb_int_hash_func(mrb, ((intptr_t)irep) ^ irep->syms[i]) & (MRB_CONST_CACHE_SIZE-1);
++    if (mrb->const_cache[h].irep == irep) mrb->const_cache[h].irep = NULL;
++  }
++  for (int i = 0; i < irep->plen; i++) {
++    struct mrb_frozen_lit *e = FROZEN_LIT(mrb, irep, (uint32_t)i);
++    if (e->irep == irep) e->irep = NULL;
++  }
++}
++
+ /**
+  * @brief Executes a sequence of mruby bytecode instructions.
+  *
+@@ -3087,6 +3135,10 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
    uint16_t c;
    mrb_sym mid;
    const struct mrb_irep_catch_handler *ch;
 +  mrb_value cfunc_ret;
++  mrb_value recv;
++  struct RClass *cls;
++  const struct mrb_cache_entry *mc;
  
  #ifndef MRB_USE_VM_SWITCH_DISPATCH
    static const void * const optable[] = {
-@@ -3270,7 +3276,7 @@ RETRY_TRY_BLOCK:
+@@ -3241,6 +3293,13 @@ RETRY_TRY_BLOCK:
+     }
+ 
+     CASE(OP_GETGV, BB) {
++      {
++        const struct mrb_gv_cache_entry *e = &mrb->gv_cache[irep->syms[b] & (MRB_GV_CACHE_SIZE-1)];
++        if (mrb_likely(e->slot && e->sym == irep->syms[b])) {
++          regs[a] = *e->slot;
++          NEXT;
++        }
++      }
+       mrb_value val = mrb_gv_get(mrb, irep->syms[b]);
+       ci = mrb->c->ci;
+       regs[a] = val;
+@@ -3270,7 +3329,7 @@ RETRY_TRY_BLOCK:
        mrb_value recv = regs[0];
        /* shaped fast path: self is almost always a plain object here, and the
           lookup neither allocates nor raises, so ci stays valid */
@@ -1984,7 +2338,7 @@ index c1faed2..f726f9b 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3295,7 +3301,7 @@ RETRY_TRY_BLOCK:
+@@ -3295,7 +3354,7 @@ RETRY_TRY_BLOCK:
        /* shaped fast path: only overwrite an already-present slot on an
           unfrozen object; shape transitions, frozen errors and non-objects
           take the full path */
@@ -1993,7 +2347,7 @@ index c1faed2..f726f9b 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv && !mrb_frozen_p(o)) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3478,6 +3484,8 @@ RETRY_TRY_BLOCK:
+@@ -3478,6 +3537,8 @@ RETRY_TRY_BLOCK:
          case MRB_TT_BREAK:
          case MRB_TT_EXCEPTION:
            exc = mrb_obj_value(mrb->exc);
@@ -2002,7 +2356,71 @@ index c1faed2..f726f9b 100644
            break;
          default:
            mrb_assert(!"bad mrb_type");
-@@ -3608,6 +3616,141 @@ RETRY_TRY_BLOCK:
+@@ -3577,13 +3638,13 @@ RETRY_TRY_BLOCK:
+     CASE(OP_SSEND, BBB) {
+       regs[a] = regs[0];
+     }
+-    goto L_SENDB;
++    goto L_SEND_PLAIN;
+ 
+     CASE(OP_SSEND0, BB) {
+       regs[a] = regs[0];
+       c = 0;
+     }
+-    goto L_SENDB;
++    goto L_SEND_PLAIN;
+ 
+     CASE(OP_SSENDB, BBB) {
+       regs[a] = regs[0];
+@@ -3591,12 +3652,45 @@ RETRY_TRY_BLOCK:
+     goto L_SENDB;
+ 
+     CASE(OP_SEND, BBB)
+-    goto L_SENDB;
++    goto L_SEND_PLAIN;
+ 
+     CASE(OP_SEND0, BB) {
+       c = 0;
+     }
+-    goto L_SENDB;
++
++    /* VxAce3DS: most calls: no block given, a public Ruby method, in the method cache. The rest goes on at
++       L_SEND_FOUND, or at L_SENDB, which does it all. */
++    L_SEND_PLAIN:
++    if (mrb_unlikely(mrb_vxace_prof_pending | (c >= CALL_MAXARGS))) goto L_SENDB;
++    mid = irep->syms[b];
++    recv = regs[a];
++    cls = mrb_class(mrb, recv);
++    mc = &mrb->cache[mrb_method_cache_slot(cls, mid)];
++    if (mc->c != cls || mc->mid != mid) {
++      mc++;
++      if (mc->c != cls || mc->mid != mid) goto L_SEND_FULL;
++    }
++    if (mrb_unlikely(!mc->plain || ci + 1 >= mrb->c->ciend)) goto L_SEND_FOUND;
++    {
++      mrb_callinfo *nci = ci + 1;
++      const struct RProc *p = mc->m.as.proc;
++      nci->n = c;
++      nci->kw = 0;
++      nci->cci = CINFO_NONE;
++      nci->vis = MRB_METHOD_PUBLIC_FL;
++      nci->mid = mid;
++      nci->proc = p;
++      nci->blk = NULL;
++      mrb_value *st = nci->stack = ci->stack + a;
++      SET_NIL_VALUE(st[c+1]);
++      nci->u.target_class = mc->c0;
++      if (mrb_unlikely(mrb->c->svars)) mrb->c->svars[nci - mrb->c->cibase] = NULL;
++      mrb->c->ci = ci = nci;
++      irep = p->body.irep;
++      ci->pc = irep->iseq;
++      if (mrb_unlikely(st + ((irep->nregs < 4) ? 4 : irep->nregs) >= mrb->c->stend)) stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
++      JUMP;
++    }
+ 
+     L_SEND_SYM:
+     c = 1;
+@@ -3608,6 +3702,142 @@ RETRY_TRY_BLOCK:
      L_SENDB:
      mid = irep->syms[b];
      L_SENDB_SYM:
@@ -2014,13 +2432,14 @@ index c1faed2..f726f9b 100644
 +       and may be called from here. Everything else, and every error, goes to L_SEND_FULL below, which
 +       starts over; nothing is changed before that, except that an unused block slot is cleared. */
 +    if (mrb_likely(c < CALL_MAXARGS)) {
-+      mrb_value recv = regs[a];
-+      struct RClass *cls = (insn == OP_SUPER) ? CI_TARGET_CLASS(ci)->super : mrb_class(mrb, recv);
-+      const struct mrb_cache_entry *mc = &mrb->cache[mrb_method_cache_slot(cls, mid)];
++      recv = regs[a];
++      cls = (insn == OP_SUPER) ? CI_TARGET_CLASS(ci)->super : mrb_class(mrb, recv);
++      mc = &mrb->cache[mrb_method_cache_slot(cls, mid)];
 +      if (mc->c != cls || mc->mid != mid) {
 +        mc++;
 +        if (mc->c != cls || mc->mid != mid) goto L_SEND_FULL;
 +      }
++    L_SEND_FOUND:;
 +      const uint32_t mflags = mc->m.flags;
 +      if (mrb_unlikely(mflags & MRB_METHOD_VISIBILITY_MASK) &&
 +          (insn == OP_SEND || insn == OP_SEND0 || insn == OP_SENDB)) goto L_SEND_FULL;
@@ -2144,7 +2563,7 @@ index c1faed2..f726f9b 100644
      {
        mrb_method_t m;
        mrb_value recv, blk;
-@@ -3731,6 +3874,9 @@ RETRY_TRY_BLOCK:
+@@ -3731,6 +3961,9 @@ RETRY_TRY_BLOCK:
  
        /* cfunc epilogue */
        mrb_gc_arena_shrink(mrb, ai);
@@ -2154,7 +2573,7 @@ index c1faed2..f726f9b 100644
        if (mrb_unlikely(mrb->exc)) goto L_RAISE;
        ci = mrb->c->ci;
        if (!ci->u.keep_context) { /* return from context modifying method (resume/yield) */
-@@ -3776,6 +3922,32 @@ RETRY_TRY_BLOCK:
+@@ -3776,6 +4009,32 @@ RETRY_TRY_BLOCK:
          mrb_raisef(mrb, E_TYPE_ERROR, "wrong type %T (expected Proc)", regs[a]);
        }
        const struct RProc *p = mrb_proc_ptr(regs[a]);
@@ -2187,7 +2606,7 @@ index c1faed2..f726f9b 100644
        /* CINFO_NONE rather than CINFO_DIRECT: the proc runs inside this
           mrb_vm_exec(), so a break crossing this frame is unwound here. The
           unwind throws past any frame it finds carrying another cci, out to a
-@@ -3817,6 +3989,13 @@ RETRY_TRY_BLOCK:
+@@ -3817,6 +4076,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_ENTER, W) {
@@ -2201,7 +2620,7 @@ index c1faed2..f726f9b 100644
        if (vm_op_enter(mrb, a) == VM_RAISE) goto L_RAISE;
        ci = mrb->c->ci;
        irep = ci->proc->body.irep;
-@@ -3927,6 +4106,17 @@ RETRY_TRY_BLOCK:
+@@ -3927,6 +4193,17 @@ RETRY_TRY_BLOCK:
      L_RETURN_FALSE:
        v = mrb_false_value();
      L_RETURN:
@@ -2219,3 +2638,18 @@ index c1faed2..f726f9b 100644
        /* cipop below may allocate (env unshare), and the returning frame's
           slots are no longer scanned after the pop, so keep a heap return
           value in the arena; immediates need no protection and skipping the
+@@ -4447,6 +4724,14 @@ RETRY_TRY_BLOCK:
+     CASE(OP_STRING, BB) {
+       mrb_int len;
+ 
++      if (ci->pc[0] == OP_SEND0 && ci->pc[1] == a && irep->syms[ci->pc[2]] == MRB_SYM(freeze)) {
++        mrb_value s = frozen_literal(mrb, irep, b);
++        if (mrb_likely(!mrb_undef_p(s))) {
++          regs[a] = s;
++          ci->pc += 3;
++          NEXT;
++        }
++      }
+       mrb_assert((irep->pool[b].tt&IREP_TT_NFLAG)==0);
+       len = irep->pool[b].tt >> 2;
+       if (irep->pool[b].tt & IREP_TT_SFLAG) {
