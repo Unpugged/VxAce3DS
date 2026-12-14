@@ -248,7 +248,10 @@ In-game speed (Dec 13 2026, from fix1's hardware log and counters in Azahar)
 - Window.__sync_all (source/ruby/30_window.rb) runs for every window on every frame, in Ruby: ~2% of
   the walking samples. Skip unchanged windows, or move it to C.
 - The profiler only records samples taken over 40 ms into a frame, so work early in a frame is hidden.
-- Loading an existing save: the load screen shows ERROR / VERSION OUTDATED for every slot (headers not read).
+- LAST RESORT, not to be built without asking (decided 2026-12-14: accuracy comes first). RGSS3 games
+  advance one small step per frame and normally expect 60 FPS, so low FPS probably means slow motion as well
+  as choppiness: 30 FPS would be about half speed (compare walking speed with the PC to confirm). Refreshing
+  the graphics less often than the game logic would bring the speed closer to real, but look less smooth.
 
 CIA packaging (2026-12-04)
 - tools/make_cia.sh builds vxace3ds.cia with makerom (C:\Modding\3ds\makerom). tools/run_cia.ps1 installs it in Azahar and boots it.

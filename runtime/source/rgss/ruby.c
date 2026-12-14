@@ -146,6 +146,13 @@ static mrb_value i_press(mrb_state* mrb, mrb_value self) { return mrb_bool_value
 static mrb_value i_trigger(mrb_state* mrb, mrb_value self) { return mrb_bool_value(input_trigger(key_arg(mrb))); }
 static mrb_value i_repeat(mrb_state* mrb, mrb_value self) { return mrb_bool_value(input_repeat(key_arg(mrb))); }
 static mrb_value i_dir4(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(input_dir4()); }
+/* Overwrites the start of a String the game passed to Windows as a buffer. */
+static void copy_out(mrb_state* mrb, mrb_value buf, const void* data, mrb_int size)
+{
+	mrb_str_modify(mrb, mrb_str_ptr(buf));
+	memcpy(RSTRING_PTR(buf), data, (size_t)(RSTRING_LEN(buf) < size ? RSTRING_LEN(buf) : size));
+}
+
 /* Input.__keyboard_state(buf, scan): overwrite the start of a String with the 256 key states that
  * GetKeyboardState reports. scan also reads the buttons, for games that replace Input.update. */
 static mrb_value i_keyboard_state(mrb_state* mrb, mrb_value self)
@@ -154,9 +161,7 @@ static mrb_value i_keyboard_state(mrb_state* mrb, mrb_value self)
 	mrb_bool scan = FALSE;
 	mrb_get_args(mrb, "S|b", &buf, &scan);
 	if (scan) input_scan();
-	mrb_str_modify(mrb, mrb_str_ptr(buf));
-	mrb_int n = RSTRING_LEN(buf) < 256 ? RSTRING_LEN(buf) : 256;
-	memcpy(RSTRING_PTR(buf), controls_vk_state(), (size_t)n);
+	copy_out(mrb, buf, controls_vk_state(), 256);
 	return buf;
 }
 
@@ -168,17 +173,41 @@ static mrb_value i_vk_down(mrb_state* mrb, mrb_value self)
 	return mrb_bool_value(controls_vk_state()[vk & 0xFF] != 0);
 }
 
-/* Input.__xinput_state(buf): fill in an XINPUT_STATE. False if the player didn't pick a controller. */
-static mrb_value i_xinput_state(mrb_state* mrb, mrb_value self)
+
+/* Win32API#call. Scripts make these calls all through every frame, so the answer's kind is settled once, in
+ * Win32API#initialize (source/ruby/60_compat.rb, KINDS), and the frequent ones are answered here. The rest
+ * of the known functions go to Win32API#__call_known. A function we don't have does nothing and returns 0. */
+static mrb_value w32_call(mrb_state* mrb, mrb_value self)
 {
-	mrb_value buf;
-	u8 state[16];
-	mrb_get_args(mrb, "S", &buf);
-	if (!controls_xinput_state(state)) return mrb_false_value();
-	mrb_str_modify(mrb, mrb_str_ptr(buf));
-	mrb_int n = RSTRING_LEN(buf) < 16 ? RSTRING_LEN(buf) : 16;
-	memcpy(RSTRING_PTR(buf), state, (size_t)n);
-	return mrb_true_value();
+	enum { UNKNOWN, KNOWN, KEY_STATE, KEYBOARD_STATE, XINPUT_GET, XINPUT_SET };
+	const mrb_value* argv;
+	mrb_int argc;
+	mrb_value kind = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@kind"));
+	mrb_get_args(mrb, "*", &argv, &argc);
+	switch (mrb_integer_p(kind) ? mrb_integer(kind) : KNOWN)
+	{
+	case UNKNOWN:
+	case XINPUT_SET:   /* vibration */
+		return mrb_fixnum_value(0);
+	case KEY_STATE:
+		if (argc < 1 || !mrb_integer_p(argv[0])) break;
+		/* 0x8080 as a signed SHORT: passes &0x8000, &0x80 and <0 checks */
+		return mrb_fixnum_value(controls_vk_state()[mrb_integer(argv[0]) & 0xFF] ? -32640 : 0);
+	case KEYBOARD_STATE:
+		if (argc < 1 || !mrb_string_p(argv[0])) break;
+		input_scan();
+		copy_out(mrb, argv[0], controls_vk_state(), 256);
+		return mrb_fixnum_value(1);
+	case XINPUT_GET:   /* (pad number, XINPUT_STATE): 0, or 1167, "not connected", unless the player chose a controller */
+	{
+		u8 state[16];
+		if (argc < 2 || !mrb_integer_p(argv[0]) || mrb_integer(argv[0]) != 0 || !mrb_string_p(argv[1]) ||
+			!controls_xinput_state(state)) return mrb_fixnum_value(1167);
+		copy_out(mrb, argv[1], state, sizeof(state));
+		return mrb_fixnum_value(0);
+	}
+	}
+	return mrb_funcall_argv(mrb, self, mrb_intern_lit(mrb, "__call_known"), argc, argv);
 }
 static mrb_value i_dir8(mrb_state* mrb, mrb_value self) { return mrb_fixnum_value(input_dir8()); }
 
@@ -270,7 +299,9 @@ static void define_bindings(mrb_state* mrb)
 	mrb_define_module_function(mrb, in, "dir8", i_dir8, MRB_ARGS_NONE());
 	mrb_define_module_function(mrb, in, "__keyboard_state", i_keyboard_state, MRB_ARGS_ARG(1, 1));
 	mrb_define_module_function(mrb, in, "__vk_down?", i_vk_down, MRB_ARGS_REQ(1));
-	mrb_define_module_function(mrb, in, "__xinput_state", i_xinput_state, MRB_ARGS_REQ(1));
+	struct RClass* w = mrb_define_class(mrb, "Win32API", mrb->object_class);
+	mrb_define_method(mrb, w, "call", w32_call, MRB_ARGS_ANY());
+	mrb_define_method(mrb, w, "Call", w32_call, MRB_ARGS_ANY());
 	/* In RGSS3 the key constants are Symbols: Input::C == :C. */
 	for (int k = 1; k < RGSS_KEY_MAX; k++)
 	{

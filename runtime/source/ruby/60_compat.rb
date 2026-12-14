@@ -161,20 +161,25 @@ class Win32API
   SCREEN_W = 1920
   SCREEN_H = 1080
   HANDLE = 0x1000
+  # How `call` answers: 0 nothing to do, 1 __call_known, 2 and up in C. Keep in step with w32_call.
+  KINDS = { 'GetAsyncKeyState' => 2, 'GetKeyState' => 2, 'GetKeyboardState' => 3,
+            'XInputGetState' => 4, 'XInputSetState' => 5 }
   def initialize(dll, func, *_)
     @dll = dll.to_s.downcase.sub(/\.dll\z/, '')
     @func = func.to_s.sub(/[AW]\z/, '')
-    @known = %w[GetSystemMetrics SystemParametersInfo GetWindowRect GetClientRect FindWindow
-                GetDC CreateWindowEx GetActiveWindow GetForegroundWindow GetAsyncKeyState GetKeyState
+    @kind = KINDS[@func]
+    @kind ||= %w[GetSystemMetrics SystemParametersInfo GetWindowRect GetClientRect FindWindow
+                GetDC CreateWindowEx GetActiveWindow GetForegroundWindow
                 ShowWindow UpdateWindow SetWindowPos SetWindowLong FillRect ReleaseDC
                 CreateSolidBrush DeleteObject SendInput GetPrivateProfileString
-                WritePrivateProfileString GetKeyboardState SetKeyboardState GetKeyboardLayout
+                WritePrivateProfileString SetKeyboardState GetKeyboardLayout
                 MapVirtualKeyEx MapVirtualKey ToUnicodeEx ToUnicode ToAscii ShowCursor
-                ScreenToClient GetCursorPos XInputGetState XInputSetState].include?(@func)
-    __vxace_warn_once("Win32API #{dll}.#{func}") unless @known
+                ScreenToClient GetCursorPos].include?(@func) ? 1 : 0
+    __vxace_warn_once("Win32API #{dll}.#{func}") if @kind == 0
   end
 
-  def call(*a)
+  # The functions that `call` (w32_call in source/rgss/ruby.c) doesn't answer itself.
+  def __call_known(*a)
     case @func
     when 'GetSystemMetrics'
       case a[0] when 0, 16 then SCREEN_W when 1, 17 then SCREEN_H else 0 end
@@ -191,18 +196,13 @@ class Win32API
     when 'ShowWindow', 'UpdateWindow', 'SetWindowPos', 'FillRect', 'ReleaseDC', 'DeleteObject'
       1
     when 'GetKeyboardState'
-      # (buf): 256 bytes, 0x80 per held key. Called once a frame by keyboard scripts.
-      # Which 3DS button is which key: source/controls.c.
+      # (buf): 256 bytes, 0x80 per held key. Called once a frame by keyboard scripts, with a String or
+      # an address. Which 3DS button is which key: source/controls.c.
       buf = a[0].is_a?(String) ? a[0] : DL.__buf(a[0].to_i)
       Input.__keyboard_state(buf, true) if buf
       1
     when 'GetAsyncKeyState', 'GetKeyState'
       Input.__vk_down?(a[0].to_i) ? -32640 : 0  # 0x8080 as a signed SHORT: passes &0x8000, &0x80 and <0 checks
-    when 'XInputGetState'
-      # (pad number, XINPUT_STATE): 0, or 1167 for "not connected" unless the player chose a controller.
-      a[0] == 0 && a[1].is_a?(String) && Input.__xinput_state(a[1]) ? 0 : 1167
-    when 'XInputSetState'   # vibration
-      0
     when 'SetKeyboardState', 'ShowCursor'
       1
     when 'GetKeyboardLayout'
