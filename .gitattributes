@@ -2,3 +2,4 @@
 *.sh text eol=lf
 *.patch text eol=lf
 *.bin binary
+*.gcda binary

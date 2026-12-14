@@ -43,7 +43,19 @@ MRBC		?=	$(MRUBY_DIR)/build/host/bin/mrbc.exe
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -mno-unaligned-access
 
-CFLAGS	:=	-g -Wall -O2 -mword-relocations \
+# Profile-guided optimization (tools/pgo.md). PGO=use (the default) compiles with the branch counts in pgo/,
+# PGO=gen records new ones, PGO=off does neither. mruby_config/3ds.rb does the same for mruby. After
+# changing it, delete the objects of both.
+PGO		?=	use
+ifeq ($(PGO),gen)
+OPT		:=	-O3 -fprofile-arcs -fprofile-update=single -fprofile-info-section=vx_gcov_info -DVX_PGO_GEN
+else ifeq ($(PGO),use)
+OPT		:=	-O3 -fprofile-use -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch
+else
+OPT		:=	-O2
+endif
+
+CFLAGS	:=	-g -Wall $(OPT) -mword-relocations \
 			-ffunction-sections \
 			$(ARCH)
 
@@ -62,7 +74,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc
 
-LIBS	:= -lcitro2d -lcitro3d -lctru -lm
+LIBS	:= -lcitro2d -lcitro3d -lctru -lm $(if $(filter gen,$(PGO)),-lgcov)
 ifneq ($(HAVE_MRUBY),)
 LIBS	:= -L$(MRUBY_BUILD)/lib -lmruby $(LIBS)
 endif

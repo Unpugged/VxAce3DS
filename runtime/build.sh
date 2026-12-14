@@ -8,5 +8,7 @@ cd "$(dirname "$0")" || exit 1
 # Stamp the runtime with its git commit; main.c is touched so line 1 of the log is never stale.
 export RUNTIME_GIT=$(git describe --always --dirty 2>/dev/null || echo unknown)
 touch source/main.c
+# Branch counts for profile-guided optimization go next to the objects they belong to (tools/pgo.md).
+[ -d pgo/build ] && mkdir -p build && cp -r pgo/build/. build/
 make "$@" 2>&1 | grep -v -E '^\s+\||^\s+\^|^\s*[0-9]+ \|'
 exit "${PIPESTATUS[0]}"

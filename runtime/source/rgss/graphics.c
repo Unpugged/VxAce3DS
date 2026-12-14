@@ -12,6 +12,7 @@
 #include "ctlpanel.h"
 #include "loadscreen.h"
 #include "log.h"
+#include "pgo.h"
 #include "prof.h"
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
@@ -470,6 +471,7 @@ bool graphics_update(void)
 	frame_count++;
 	log_screen_update();
 	input_poll();
+	pgo_update();
 	if (ctlpanel_update())   /* the game was paused: don't count that as a slow frame */
 	{
 		t_last_end = svcGetSystemTick();

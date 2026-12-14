@@ -40,4 +40,6 @@ call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 rem Ruby first on PATH so rake and its helpers resolve to the portable copy.
 set "PATH=%RUBYBIN%;%PATH%"
 cd /d "%HERE%third_party\mruby" || exit /b 1
+rem Branch counts for profile-guided optimization go next to the objects they belong to (tools/pgo.md).
+if exist "%HERE%pgo\mruby" xcopy /q /y /e /i "%HERE%pgo\mruby" build\3ds >nul
 call rake.bat -j4 MRUBY_CONFIG="%HERE%mruby_config\3ds.rb" %*

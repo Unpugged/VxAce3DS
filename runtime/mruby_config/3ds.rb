@@ -37,7 +37,13 @@ MRuby::CrossBuild.new('3ds') do |conf|
 
   conf.cc do |cc|
     cc.command = "#{bin}/arm-none-eabi-gcc.exe"
-    cc.flags = [%w[-std=gnu99 -O2 -g -Wall -mword-relocations -ffunction-sections -fdata-sections], arch]
+    # Profile-guided optimization, as in the Makefile (see tools/pgo.md).
+    opt = case ENV['PGO'] || 'use'
+          when 'gen' then %w[-O3 -fprofile-arcs -fprofile-update=single -fprofile-info-section=vx_gcov_info]
+          when 'use' then %w[-O3 -fprofile-use -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch]
+          else %w[-O2]
+          end
+    cc.flags = [%w[-std=gnu99 -g -Wall -mword-relocations -ffunction-sections -fdata-sections], opt, arch]
     cc.include_paths << "#{DEVKITPRO_WIN}/libctru/include"
     # Lookup caches: mruby's defaults (256 methods, 64 constants, 256 instance variables) are far
     # too small for a full RGSS3 game, and every method miss scans whole method tables. These
