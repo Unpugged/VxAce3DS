@@ -23,7 +23,7 @@ typedef struct
 {
 	Drawable ground, upper;
 	Bitmap* bitmaps[9];
-	RgssTable *map_data, *flags;
+	RgssTable *map_data, *flags, *flash_data;
 	int ox, oy;
 	bool visible, disposed;
 	unsigned anim;   /* update calls */
@@ -74,6 +74,55 @@ static Tilemap* tilemap_get(mrb_state* mrb, mrb_value self)
 	return t;
 }
 
+/* The pieces of one map layer, grouped by texture: cells don't overlap, so the order inside a layer doesn't
+ * matter, and the GPU is much faster (and needs far fewer commands) without changing texture at every tile. */
+typedef struct { Quad quad; int next; } Piece;
+typedef struct
+{
+	Piece* pieces;
+	int count, cap;
+	struct { C3D_Tex* tex; int first, last; } groups[160];
+	int ngroups;
+} Layer;
+
+static void layer_add(Layer* l, const Quad* q, const Clip* clip)
+{
+	if (q->x >= clip->x1 || q->y >= clip->y1 || q->x + q->w <= clip->x0 || q->y + q->h <= clip->y0) return;
+	if (l->count == l->cap)
+	{
+		int cap = l->cap ? l->cap * 2 : 1024;
+		Piece* grown = realloc(l->pieces, cap * sizeof(Piece));
+		if (!grown) return;
+		l->pieces = grown;
+		l->cap = cap;
+	}
+	int g = l->ngroups - 1;   /* neighbours often share one, so look from the newest */
+	while (g >= 0 && l->groups[g].tex != q->tex) g--;
+	if (g < 0)
+	{
+		if (l->ngroups == (int)(sizeof(l->groups) / sizeof(l->groups[0]))) { graphics_draw_quad(q, clip); return; }
+		g = l->ngroups++;
+		l->groups[g].tex = q->tex;
+		l->groups[g].first = -1;
+	}
+	int i = l->count++;
+	l->pieces[i].quad = *q;
+	l->pieces[i].next = -1;
+	if (l->groups[g].first < 0) l->groups[g].first = i;
+	else l->pieces[l->groups[g].last].next = i;
+	l->groups[g].last = i;
+}
+
+static void layer_draw(Layer* l, const Clip* clip)
+{
+	for (int g = 0; g < l->ngroups; g++)
+		for (int i = l->groups[g].first; i >= 0; i = l->pieces[i].next) graphics_draw_quad(&l->pieces[i].quad, clip);
+	l->count = l->ngroups = 0;
+}
+
+static Layer layers[3];
+static Layer* layer;   /* where blit puts its pieces */
+
 /* Copies a w x h piece of b at (sx, sy) to screen (dx, dy). Pieces are 16 or 32 px and aligned,
  * so they never cross one of the bitmap's tile textures. Only the tiles actually drawn get
  * uploaded. */
@@ -93,7 +142,7 @@ static void blit(Bitmap* b, int sx, int sy, int w, int h, float dx, float dy, co
 		.x = dx, .y = dy, .w = (float)w, .h = (float)h,
 		.tint_color = 0xFF000000,
 	};
-	graphics_draw_quad(&q, clip);
+	layer_add(layer, &q, clip);
 }
 
 static Bitmap* usable(Tilemap* t, int set)
@@ -211,20 +260,56 @@ static void tilemap_draw_layer(Tilemap* t, bool upper, float ox, float oy, const
 			for (int z = 0; z < 3; z++)
 			{
 				int id = cell(m, cx, cy, z);
+				layer = &layers[z];
 				if (id && star(t, id) == upper) draw_tile(t, id, dx, dy, clip);
-				/* Shadows (layer 3, bits 0-3 = quarters) go between the A layers and B-E. */
-				if (z == 1 && !upper)
-				{
-					int sh = cell(m, cx, cy, 3) & 0x0F;
-					for (int q = 0; q < 4; q++)
-						if (sh & (1 << q))
-						{
-							float qx = dx + (q % 2) * HALF, qy = dy + (q / 2) * HALF;
-							fill_clipped((Clip){ qx, qy, qx + HALF, qy + HALF }, clip, 0x80000000);
-						}
-				}
 			}
 		}
+	layer_draw(&layers[0], clip);
+	layer_draw(&layers[1], clip);
+	if (!upper)   /* Shadows (layer 3, bits 0-3 = quarters) go between the A layers and B-E. */
+		for (int cy = cy0; cy <= cy1; cy++)
+			for (int cx = cx0; cx <= cx1; cx++)
+			{
+				int sh = cell(m, cx, cy, 3) & 0x0F;
+				if (!sh) continue;
+				float dx = bx + cx * TILE, dy = by + cy * TILE;
+				if ((sh & 5) == 5 || (sh & 10) == 10 || sh == 3 || sh == 12)   /* usual shapes in one or two pieces */
+				{
+					if (sh == 15) fill_clipped((Clip){ dx, dy, dx + TILE, dy + TILE }, clip, 0x80000000);
+					else if (sh == 5) fill_clipped((Clip){ dx, dy, dx + HALF, dy + TILE }, clip, 0x80000000);
+					else if (sh == 10) fill_clipped((Clip){ dx + HALF, dy, dx + TILE, dy + TILE }, clip, 0x80000000);
+					else if (sh == 3) fill_clipped((Clip){ dx, dy, dx + TILE, dy + HALF }, clip, 0x80000000);
+					else if (sh == 12) fill_clipped((Clip){ dx, dy + HALF, dx + TILE, dy + TILE }, clip, 0x80000000);
+					else goto quarters;
+					continue;
+				}
+			quarters:
+				for (int q = 0; q < 4; q++)
+					if (sh & (1 << q))
+					{
+						float qx = dx + (q % 2) * HALF, qy = dy + (q / 2) * HALF;
+						fill_clipped((Clip){ qx, qy, qx + HALF, qy + HALF }, clip, 0x80000000);
+					}
+			}
+	layer_draw(&layers[2], clip);
+
+	/* Flashing cells (Tilemap#flash_data, 0xRGB) pulse in their colour. */
+	if (!upper && t->flash_data)
+	{
+		int beat = (int)(t->anim % 32);
+		u32 strength = (u32)(90 + (beat < 16 ? beat : 32 - beat) * 5);
+		graphics_set_blend(1);
+		for (int cy = cy0; cy <= cy1; cy++)
+			for (int cx = cx0; cx <= cx1; cx++)
+			{
+				int c = cell(t->flash_data, cx, cy, 0);
+				if (!c) continue;
+				float dx = bx + cx * TILE, dy = by + cy * TILE;
+				fill_clipped((Clip){ dx, dy, dx + TILE, dy + TILE }, clip,
+					C2D_Color32((u8)((c >> 8 & 15) * 17), (u8)((c >> 4 & 15) * 17), (u8)((c & 15) * 17), (u8)strength));
+			}
+		graphics_set_blend(0);
+	}
 }
 
 static void draw_ground(Drawable* d, float ox, float oy, const Clip* clip)
@@ -329,8 +414,7 @@ static mrb_value tm_set_flash_data(mrb_state* mrb, mrb_value self)
 {
 	mrb_value v;
 	mrb_get_args(mrb, "o", &v);
-	tilemap_get(mrb, self);
-	if (!mrb_nil_p(v)) rgss_warn_once("Tilemap#flash_data");
+	tilemap_get(mrb, self)->flash_data = mrb_nil_p(v) ? NULL : rgss_table_get(mrb, v);
 	rgss_keep(mrb, self, "@flash_data", v);
 	return v;
 }

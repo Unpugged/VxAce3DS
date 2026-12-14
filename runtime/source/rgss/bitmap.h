@@ -17,6 +17,8 @@ typedef struct
 	C3D_Tex tex;
 	int x, y, w, h;      /* area of the bitmap this tile covers */
 	bool created, dirty;
+	bool blank;          /* nothing in it, as of the last sync: not drawn or uploaded */
+	short dx0, dy0, dx1, dy1;   /* the part that changed since the upload, while dirty */
 	unsigned last_draw;  /* draw frame it was last synced for drawing in; 0 = never */
 	unsigned failed_at;  /* draw frame its upload last failed for lack of memory; 0 = it didn't */
 } BitmapTile;
@@ -26,6 +28,7 @@ typedef struct
  * obvious instead of silently absent; it is retried every half second until memory frees up. */
 static inline C3D_Tex* bitmap_tile_tex(BitmapTile* t, float* tw, float* th)
 {
+	if (t->blank) return NULL;
 	if (t->created) { *tw = t->tex.width; *th = t->tex.height; return &t->tex; }
 	if (!t->failed_at) return NULL;
 	*tw = t->w; *th = t->h;
@@ -39,6 +42,7 @@ typedef struct Bitmap
 	BitmapTile* tiles;
 	int tiles_x, tiles_y;
 	bool disposed;
+	int ink_x0, ink_y0, ink_x1, ink_y1;   /* everything outside this area is transparent */
 	bool no_pack;        /* packing didn't pay off; cleared when the pixels change */
 	char* src;           /* file the pixels came from, while they are unmodified (they can be reloaded) */
 	uint32_t* packed;    /* run-length-encoded pixels of an evicted bitmap with no file to reload */

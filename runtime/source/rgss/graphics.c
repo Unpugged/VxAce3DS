@@ -26,6 +26,9 @@
 #include "rgss/graphics.h"
 #include "rgss/input.h"
 
+/* GPU commands of one frame. Each switch to another texture takes about 200 bytes. */
+#define GPU_COMMAND_BYTES (1024 * 1024)
+
 #define TOP_W 400
 #define TOP_H 240
 #define BLACK C2D_Color32(0, 0, 0, 0xFF)
@@ -35,6 +38,8 @@ static C3D_Tex game_tex, frozen_tex;
 static C3D_RenderTarget* game_target;
 static int tex_w, tex_h;
 static bool targets_ready, frozen;
+static C3D_Tex map_tex;   /* a running transition's picture, as alpha, at half the screen's size */
+static float map_vague;
 
 static unsigned frame_count;
 static int screen_w = 544, screen_h = 416;
@@ -52,19 +57,22 @@ static int list_count, list_cap;
 /* What to draw this frame, in order. */
 typedef struct
 {
-	enum { CMD_QUAD, CMD_RECT, CMD_CLIP, CMD_BLEND } op;
+	enum { CMD_QUAD, CMD_RECT, CMD_CLIP, CMD_BLEND, CMD_TONE } op;
 	union
 	{
 		Quad quad;
 		struct { Clip area; u32 color; } rect;
 		Clip clip;   /* for the quads that follow */
 		int blend;
+		Tint tone;
 	};
 } Cmd;
 static Cmd* cmds;
 static int cmd_count, cmd_cap;
 static int list_blend;   /* the state at the end of the list so far */
 static Clip list_clip;
+static Tint list_tone;
+static float list_gray;   /* from the viewports over what is being listed */
 static unsigned next_serial;
 
 /* Without mruby there are no bitmaps; bitmap.c overrides this when linked. */
@@ -125,7 +133,7 @@ static C3D_Tex missing_tex;
 
 bool graphics_init(void)
 {
-	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) { log_printf("C3D_Init failed\n"); return false; }
+	if (!C3D_Init(GPU_COMMAND_BYTES)) { log_printf("C3D_Init failed\n"); return false; }
 	if (!C2D_Init(16384)) { log_printf("C2D_Init failed\n"); return false; }
 	C2D_Prepare();
 	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
@@ -281,6 +289,15 @@ void graphics_set_blend(int type)
 	if (c) list_blend = c->blend = type;
 }
 
+void graphics_set_tone(const Tint* tone)
+{
+	Tint t = tone ? *tone : (Tint){ 0, 0, 0, 0 };
+	t.gray = 1.0f - (1.0f - t.gray) * (1.0f - list_gray);
+	if (memcmp(&t, &list_tone, sizeof(Tint)) == 0) return;
+	Cmd* c = add_cmd(CMD_TONE);
+	if (c) c->tone = list_tone = t;
+}
+
 void graphics_draw_quad(const Quad* q, const Clip* clip)
 {
 	if (q->angle == 0 && (q->x >= clip->x1 || q->y >= clip->y1 || q->x + q->w <= clip->x0 || q->y + q->h <= clip->y0)) return;
@@ -297,6 +314,11 @@ void graphics_draw_quad(const Quad* q, const Clip* clip)
 void graphics_fill(const Clip* a, u32 color)
 {
 	if (a->x1 <= a->x0 || a->y1 <= a->y0) return;
+	if (list_gray > 0)
+	{
+		float r = color & 255, g = color >> 8 & 255, b = color >> 16 & 255, y = r * 0.299f + g * 0.587f + b * 0.114f;
+		color = C2D_Color32((u8)(r + (y - r) * list_gray + 0.5f), (u8)(g + (y - g) * list_gray + 0.5f), (u8)(b + (y - b) * list_gray + 0.5f), color >> 24);
+	}
 	Cmd* c = add_cmd(CMD_RECT);
 	if (!c) return;
 	c->rect.area = *a;
@@ -325,6 +347,74 @@ static void gpu_blend(int type)
 		break;
 	}
 	current_blend = type;
+}
+
+/* Tones, done in the GPU's colour combiner. citro2d only sets stages 0-3, and only when it changes between
+ * pictures and plain shapes, so for a toned picture all six stages are replaced once it has queued the
+ * picture (gpu_quad), and put back before anything that isn't toned. */
+static Tint tone_now;
+static bool tone_stale;   /* citro2d's own stages are set, or an older tone's */
+
+static u32 unit_color(float r, float g, float b, float a)
+{
+	return C2D_Color32((u8)(r * 255.0f + 0.5f), (u8)(g * 255.0f + 0.5f), (u8)(b * 255.0f + 0.5f), (u8)(a * 255.0f + 0.5f));
+}
+
+static bool toned(void) { return tone_now.red != 0 || tone_now.green != 0 || tone_now.blue != 0 || tone_now.gray != 0; }
+
+static void set_stages(void)
+{
+	const Tint* t = &tone_now;
+	C3D_TexEnv* env[6];
+	for (int i = 0; i < 6; i++) C3D_TexEnvInit(env[i] = C3D_GetTexEnv(i));
+	C3D_TexEnvSrc(env[0], C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(env[0], C3D_Alpha, GPU_MODULATE);
+	if (!toned())   /* as citro2d has it: the picture, mixed with the tint colour */
+	{
+		C3D_TexEnvSrc(env[0], C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_TEXTURE3);
+		C3D_TexEnvOpRgb(env[0], GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA);
+		C3D_TexEnvFunc(env[0], C3D_RGB, GPU_INTERPOLATE);
+		return;
+	}
+	if (t->gray > 0)
+	{
+		/* Brightness as a dot product, which the GPU takes of colours moved to 0.5..1. Then the mix. */
+		C3D_TexEnvSrc(env[0], C3D_RGB, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT);
+		C3D_TexEnvFunc(env[0], C3D_RGB, GPU_MULTIPLY_ADD);
+		C3D_TexEnvColor(env[0], 0x808080);
+		C3D_TexEnvSrc(env[1], C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env[1], C3D_RGB, GPU_DOT3_RGB);
+		C3D_TexEnvColor(env[1], 0x8ecaa6);
+		C3D_TexEnvSrc(env[2], C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE0, GPU_CONSTANT);
+		C3D_TexEnvOpRgb(env[2], GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+		C3D_TexEnvFunc(env[2], C3D_RGB, GPU_INTERPOLATE);
+		C3D_TexEnvColor(env[2], unit_color(0, 0, 0, t->gray));
+	}
+	else C3D_TexEnvSrc(env[0], C3D_RGB, GPU_TEXTURE0, 0, 0);
+	if (t->red > 0 || t->green > 0 || t->blue > 0)
+	{
+		C3D_TexEnvSrc(env[3], C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env[3], C3D_RGB, GPU_ADD);
+		C3D_TexEnvColor(env[3], unit_color(fmaxf(t->red, 0), fmaxf(t->green, 0), fmaxf(t->blue, 0), 0));
+	}
+	if (t->red < 0 || t->green < 0 || t->blue < 0)
+	{
+		C3D_TexEnvSrc(env[4], C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env[4], C3D_RGB, GPU_SUBTRACT);
+		C3D_TexEnvColor(env[4], unit_color(fmaxf(-t->red, 0), fmaxf(-t->green, 0), fmaxf(-t->blue, 0), 0));
+	}
+	C3D_TexEnvSrc(env[5], C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_TEXTURE3);
+	C3D_TexEnvOpRgb(env[5], GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA);
+	C3D_TexEnvFunc(env[5], C3D_RGB, GPU_INTERPOLATE);
+}
+
+static void gpu_tone(const Tint* tone)
+{
+	C2D_Flush();
+	bool was = toned();
+	tone_now = *tone;
+	tone_stale = toned();
+	if (was && !tone_stale) set_stages();
 }
 
 static void gpu_quad(const Quad* q, const Clip* clip)
@@ -362,7 +452,36 @@ static void gpu_quad(const Quad* q, const Clip* clip)
 	C2D_ImageTint tint;
 	for (int i = 0; i < 4; i++) { tint.corners[i].color = q->tint_color; tint.corners[i].blend = q->tint_blend; }
 	C2D_Image img = { q->tex, &sub };
+	/* Turned pictures can't be cut to the clip area beforehand, so the GPU does it. */
+	bool cut = q->angle != 0 && (clip->x0 > 0 || clip->y0 > 0 || clip->x1 < screen_w || clip->y1 < screen_h);
+	if (cut)
+	{
+		if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1) return;
+		C2D_Flush();
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)clip->x0, (u32)(tex_h - clip->y1), (u32)clip->x1, (u32)(tex_h - clip->y0));
+	}
 	C2D_DrawImage(img, &p, &tint);
+	if (tone_stale)
+	{
+		set_stages();
+		tone_stale = false;
+	}
+	if (cut)
+	{
+		C2D_Flush();
+		C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+	}
+}
+
+/* Whether the GPU command list has room for one more piece; running out stops the program. */
+static bool commands_full;   /* logged by the main thread */
+static bool gpu_has_room(void)
+{
+	u32 *buffer, size, used;
+	GPUCMD_GetBuffer(&buffer, &size, &used);
+	if (used + 4096 < size) return true;
+	commands_full = true;
+	return false;
 }
 
 static void gpu_list(void)
@@ -371,19 +490,30 @@ static void gpu_list(void)
 	C2D_SceneBegin(game_target);
 	gpu_blend(0);
 	Clip clip = { 0, 0, 0, 0 };
-	for (const Cmd *c = cmds, *end = cmds + cmd_count; c < end; c++)
+	tone_now = (Tint){ 0, 0, 0, 0 };
+	tone_stale = false;
+	for (const Cmd *c = cmds, *end = cmds + cmd_count; c < end && gpu_has_room(); c++)
 		switch (c->op)
 		{
 		case CMD_QUAD: gpu_quad(&c->quad, &clip); break;
 		case CMD_CLIP: clip = c->clip; break;
 		case CMD_BLEND: gpu_blend(c->blend); break;
+		case CMD_TONE: gpu_tone(&c->tone); break;
 		case CMD_RECT:
 		{
 			const Clip* a = &c->rect.area;
+			if (toned())   /* shapes aren't */
+			{
+				Tint keep = tone_now;
+				gpu_tone(&(Tint){ 0, 0, 0, 0 });
+				tone_now = keep;
+				tone_stale = true;
+			}
 			C2D_DrawRectSolid(a->x0, a->y0, 0.5f, a->x1 - a->x0, a->y1 - a->y0, c->rect.color);
 			break;
 		}
 		}
+	gpu_tone(&(Tint){ 0, 0, 0, 0 });
 }
 
 /* ---------------------------------------------------------------- scene */
@@ -401,23 +531,62 @@ static Drawable** take_scratch(int n)
 	return scratch;
 }
 
-static void render_viewport(Drawable* vp, const Clip* screen, Drawable** children, int nchildren)
+/* A viewport's grey applies to the finished picture below it, whatever that belongs to. Here it's given to the
+ * things drawn before it instead, which comes to the same: each is drawn greyer where that viewport covers it. */
+#define MAX_GRAYS 16
+static struct { Clip area; float gray; } grays[MAX_GRAYS];   /* bottom to top */
+static int ngrays;
+
+/* Draws d (or, if effects, its viewport effects) inside clip, under grays[from..]. */
+static void draw_under(Drawable* d, bool effects, float ox, float oy, const Clip* clip, int from, float gray)
+{
+	if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1) return;
+	for (int i = from; i < ngrays; i++)
+	{
+		const Clip* a = &grays[i].area;
+		Clip in = { fmaxf(clip->x0, a->x0), fmaxf(clip->y0, a->y0), fminf(clip->x1, a->x1), fminf(clip->y1, a->y1) };
+		if (in.x0 >= in.x1 || in.y0 >= in.y1) continue;
+		draw_under(d, effects, ox, oy, &(Clip){ clip->x0, clip->y0, clip->x1, in.y0 }, i + 1, gray);
+		draw_under(d, effects, ox, oy, &(Clip){ clip->x0, in.y1, clip->x1, clip->y1 }, i + 1, gray);
+		draw_under(d, effects, ox, oy, &(Clip){ clip->x0, in.y0, in.x0, in.y1 }, i + 1, gray);
+		draw_under(d, effects, ox, oy, &(Clip){ in.x1, in.y0, clip->x1, in.y1 }, i + 1, gray);
+		draw_under(d, effects, ox, oy, &in, i + 1, 1.0f - (1.0f - gray) * (1.0f - grays[i].gray));
+		return;
+	}
+	list_gray = gray;
+	graphics_set_tone(NULL);
+	if (effects)
+	{
+		graphics_set_blend(0);
+		d->viewport_effects(d, clip);
+		graphics_set_blend(0);
+	}
+	else d->draw(d, ox, oy, clip);
+	list_gray = 0;
+}
+
+/* The viewport's area on the screen and the offset of its contents; false if none of it shows. */
+static bool viewport_shown(Drawable* vp, const Clip* screen, Clip* area, float* ox, float* oy)
+{
+	bool visible;
+	vp->viewport_area(vp, area, ox, oy, &visible);
+	if (!visible) return false;
+	if (area->x0 < screen->x0) area->x0 = screen->x0;
+	if (area->y0 < screen->y0) area->y0 = screen->y0;
+	if (area->x1 > screen->x1) area->x1 = screen->x1;
+	if (area->y1 > screen->y1) area->y1 = screen->y1;
+	return area->x0 < area->x1 && area->y0 < area->y1;
+}
+
+/* first_gray: the first of grays[] that isn't below this viewport. */
+static void render_viewport(Drawable* vp, const Clip* screen, Drawable** children, int nchildren, int first_gray)
 {
 	Clip area;
 	float ox, oy;
-	bool visible;
-	vp->viewport_area(vp, &area, &ox, &oy, &visible);
-	if (!visible) return;
-	if (area.x0 < screen->x0) area.x0 = screen->x0;
-	if (area.y0 < screen->y0) area.y0 = screen->y0;
-	if (area.x1 > screen->x1) area.x1 = screen->x1;
-	if (area.y1 > screen->y1) area.y1 = screen->y1;
-	if (area.x0 >= area.x1 || area.y0 >= area.y1) return;
-
-	for (int i = 0; i < nchildren; i++) children[i]->draw(children[i], ox, oy, &area);
-	graphics_set_blend(0);
-	if (vp->viewport_effects) vp->viewport_effects(vp, &area);
-	graphics_set_blend(0);
+	if (!viewport_shown(vp, screen, &area, &ox, &oy)) return;
+	for (int i = 0; i < nchildren; i++) draw_under(children[i], false, ox, oy, &area, first_gray, 0);
+	if (vp->viewport_gray && vp->viewport_gray(vp) > 0) first_gray++;   /* its own colours go on after its grey */
+	if (vp->viewport_effects) draw_under(vp, true, 0, 0, &area, first_gray, 0);
 }
 
 /* Fills in the draw list. */
@@ -426,6 +595,8 @@ static void record_scene(void)
 	cmd_count = 0;
 	list_blend = 0;
 	list_clip = (Clip){ 0, 0, 0, 0 };
+	list_tone = (Tint){ 0, 0, 0, 0 };
+	list_gray = 0;
 	Clip screen = { 0, 0, (float)screen_w, (float)screen_h };
 
 	/* Top level: viewports and viewport-less drawables, by z. Children are grouped after them. */
@@ -436,21 +607,34 @@ static void record_scene(void)
 		if (!list[i]->viewport) all[ntop++] = list[i];
 	qsort(all, ntop, sizeof(Drawable*), by_z);
 
+	ngrays = 0;
+	int first_gray = 0;
+	for (int t = 0; t < ntop && ngrays < MAX_GRAYS; t++)
+	{
+		float ox, oy, gray = all[t]->is_viewport && all[t]->viewport_gray ? all[t]->viewport_gray(all[t]) : 0;
+		if (gray <= 0 || !viewport_shown(all[t], &screen, &grays[ngrays].area, &ox, &oy)) continue;
+		grays[ngrays++].gray = gray;
+	}
+
 	Drawable** kids = all + ntop;
 	for (int t = 0; t < ntop; t++)
 	{
 		Drawable* d = all[t];
 		if (!d->is_viewport)
 		{
-			d->draw(d, 0, 0, &screen);
+			draw_under(d, false, 0, 0, &screen, first_gray, 0);
 			continue;
 		}
 		int nk = 0;
 		for (int i = 0; i < list_count; i++)
 			if (list[i]->viewport == d) kids[nk++] = list[i];
 		qsort(kids, nk, sizeof(Drawable*), by_z);
-		render_viewport(d, &screen, kids, nk);
+		render_viewport(d, &screen, kids, nk, first_gray);
+		Clip area;
+		float ox, oy;
+		if (first_gray < ngrays && d->viewport_gray && d->viewport_gray(d) > 0 && viewport_shown(d, &screen, &area, &ox, &oy)) first_gray++;
 	}
+	graphics_set_tone(NULL);
 	graphics_set_blend(0);
 }
 
@@ -480,17 +664,17 @@ static void game_rect(C2D_DrawParams* p)
 }
 
 /* One frame for the helper thread: draw the list to game_tex if `scene`, show `base` with `overlay`
- * on top at overlay_alpha (0..1), then apply brightness. */
+ * on top at overlay_alpha (0..1), in the order map_tex gives if `map`, then apply brightness. */
 static struct
 {
-	bool scene;
+	bool scene, map;
 	C3D_Tex *base, *overlay;
 	float overlay_alpha;
 	int brightness;
 	u64 ticks;   /* time it took */
 } job;
 
-static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, int brightness)
+static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, bool map, int brightness)
 {
 	C2D_TargetClear(top, BLACK);
 	C2D_SceneBegin(top);
@@ -503,7 +687,47 @@ static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, int br
 	game_image(base, &sub, &img);
 	C2D_DrawImage(img, &p, NULL);
 
-	if (overlay && overlay_alpha > 0)
+	if (overlay && overlay_alpha > 0 && map)
+	{
+		/* How much of the old picture is left goes into the screen's alpha, then the old picture is mixed in by
+		 * that: alpha = (map - edge) / vague, where the edge moves from -vague to 1. */
+		float edge = (1.0f - overlay_alpha) * (1.0f + map_vague) - map_vague, scale = 1.0f / map_vague;
+		C2D_Flush();
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+		C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALPHA);
+		Tex3DS_SubTexture whole = { (u16)(screen_w / 2), (u16)(screen_h / 2), 0, 1.0f, (float)(screen_w / 2) / map_tex.width, 1.0f - (float)(screen_h / 2) / map_tex.height };
+		C2D_DrawImage((C2D_Image){ &map_tex, &whole }, &p, NULL);
+		for (int i = 0; i < 6; i++)
+		{
+			C3D_TexEnv* env = C3D_GetTexEnv(i);
+			C3D_TexEnvInit(env);
+			if (i == 0)
+			{
+				C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_CONSTANT, 0);
+				C3D_TexEnvFunc(env, C3D_Alpha, edge > 0 ? GPU_SUBTRACT : GPU_ADD);
+				C3D_TexEnvColor(env, unit_color(0, 0, 0, fminf(fabsf(edge), 1.0f)));
+			}
+			else if (scale > 1.001f && i < 5)
+			{
+				float k = fminf(scale, 4.0f);
+				C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, 0);
+				C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+				C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_4);
+				C3D_TexEnvColor(env, unit_color(0, 0, 0, k / 4));
+				scale /= k;
+			}
+		}
+		C2D_Flush();
+		tone_now = (Tint){ 0, 0, 0, 0 };
+		set_stages();
+		C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_ALPHA, GPU_ONE_MINUS_DST_ALPHA, GPU_ZERO, GPU_ONE);
+		game_image(overlay, &sub, &img);
+		C2D_DrawImage(img, &p, NULL);
+		current_blend = -1;
+		gpu_blend(0);
+	}
+	else if (overlay && overlay_alpha > 0)
 	{
 		C2D_ImageTint tint;
 		C2D_AlphaImageTint(&tint, overlay_alpha);
@@ -521,14 +745,15 @@ static void draw_frame(void* arg)
 	u64 t = svcGetSystemTick();
 	current_blend = -1;
 	if (job.scene) gpu_list();
-	present(job.base, job.overlay, job.overlay_alpha, job.brightness);
+	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
 	C3D_FrameEnd(0);
 	job.ticks = svcGetSystemTick() - t;
 }
 
 /* Sends off the frame begin_frame started. */
-static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
+static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, bool map)
 {
+	job.map = map;
 	job.scene = scene;
 	job.base = base;
 	job.overlay = overlay;
@@ -547,6 +772,12 @@ static void begin_frame(void)
 	C3D_FrameBegin(C3D_FrameCounter(0) == last_refresh ? C3D_FRAME_SYNCDRAW : 0);
 	last_refresh = C3D_FrameCounter(0);
 	bitmap_free_pending();
+	static bool told;
+	if (commands_full && !told)
+	{
+		log_printf("More pieces in one frame than the GPU command list holds: the rest wasn't drawn\n");
+		told = true;
+	}
 }
 
 #ifdef HAVE_MRUBY
@@ -597,7 +828,7 @@ bool graphics_update(void)
 	begin_frame();
 	u64 t1 = svcGetSystemTick();
 	if (!frozen) record_scene();
-	submit_frame(!frozen, frozen ? &frozen_tex : &game_tex, NULL, 0);
+	submit_frame(!frozen, frozen ? &frozen_tex : &game_tex, NULL, 0, false);
 	t_last_end = svcGetSystemTick();
 	t_wait += t1 - t0;
 	t_build += t_last_end - t1;
@@ -654,7 +885,7 @@ void graphics_freeze(void)
 	frozen = true;
 }
 
-bool graphics_transition(int duration)
+static bool crossfade(int duration, bool map)
 {
 	if (!frozen) return true;
 	frozen = false;
@@ -664,10 +895,34 @@ bool graphics_transition(int duration)
 		if (!aptMainLoop()) return false;
 		begin_frame();
 		record_scene();
-		submit_frame(true, &game_tex, &frozen_tex, 1.0f - (float)i / duration);
+		submit_frame(true, &game_tex, &frozen_tex, 1.0f - (float)i / duration, map);
 		frame_count++;
 	}
 	return true;
+}
+
+bool graphics_transition(int duration) { return crossfade(duration, false); }
+
+bool graphics_transition_map(int duration, const uint8_t* px, int w, int h, int vague)
+{
+	int mw = screen_w / 2, mh = screen_h / 2;
+	if (!frozen || duration < 1 || !C3D_TexInit(&map_tex, pow2(mw), pow2(mh), GPU_A8)) return crossfade(duration, false);
+	u8* out = map_tex.data;
+	for (int y = 0; y < mh; y++)
+		for (int x = 0; x < mw; x++)
+		{
+			const uint8_t* s = px + ((size_t)(y * h / mh) * w + x * w / mw) * 4;
+			u32 at = ((y >> 3) * (map_tex.width >> 3) + (x >> 3)) << 6;
+			at += (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
+			out[at] = (u8)((s[0] * 77 + s[1] * 150 + s[2] * 29) >> 8);
+		}
+	C3D_TexFlush(&map_tex);
+	C3D_TexSetFilter(&map_tex, GPU_LINEAR, GPU_LINEAR);
+	map_vague = (vague < 1 ? 1 : vague > 256 ? 256 : vague) / 256.0f;
+	bool ok = crossfade(duration, true);
+	finish_frame();   /* the GPU may still be reading it */
+	C3D_TexDelete(&map_tex);
+	return ok;
 }
 
 /* ---------------------------------------------------------------- properties */

@@ -15,6 +15,9 @@ bool graphics_update(void);
 void graphics_snap(uint8_t* px);
 void graphics_freeze(void);
 bool graphics_transition(int duration);
+/* The same, with the order given by a picture (RGBA, w x h): its dark parts change first. vague (1..256) is how
+ * soft the edge between the old and new picture is. */
+bool graphics_transition_map(int duration, const uint8_t* px, int w, int h, int vague);
 
 unsigned graphics_frame_count(void);
 void graphics_set_frame_count(unsigned n);
@@ -48,6 +51,8 @@ struct Drawable
 	/* Viewports only: the area children are clipped to and offset into, and post-effects. */
 	void (*viewport_area)(Drawable* self, Clip* area, float* ox, float* oy, bool* visible);
 	void (*viewport_effects)(Drawable* self, const Clip* area);
+	/* How grey the viewport's tone makes everything drawn so far, 0..1. */
+	float (*viewport_gray)(Drawable* self);
 };
 
 void graphics_add(Drawable* d);
@@ -55,6 +60,11 @@ void graphics_remove(Drawable* d);
 
 /* RGSS blend_type: 0 normal, 1 add, 2 subtract. */
 void graphics_set_blend(int type);
+
+/* Tone of the quads that follow: colour change (-1..1) after turning them grey by `gray` (0..1). NULL: none.
+ * The grey of the viewports they end up under is added to it (and to fills). Reset for every Drawable. */
+typedef struct { float red, green, blue, gray; } Tint;
+void graphics_set_tone(const Tint* tone);
 
 /* Draws a texture region. uv in texture coordinates (citro2d convention, v=1 at the top).
  * angle != 0 draws unclipped, rotated about (px, py). */

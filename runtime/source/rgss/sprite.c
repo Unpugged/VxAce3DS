@@ -81,16 +81,18 @@ static u32 rgba(double r, double g, double b, double a)
 	return C2D_Color32((u8)r, (u8)g, (u8)b, (u8)(a < 0 ? 0 : a > 255 ? 255 : a));
 }
 
-/* Tone as additive/subtractive color layers over the area; gray isn't done yet. */
+/* A viewport's tone, as additive/subtractive color layers over the area. Its children have already been
+ * drawn greyer (vp_gray), which comes to the same as doing it to the finished picture. */
 static void apply_tone(const RgssTone* t, const Clip* area)
 {
-	if (t->gray > 0) rgss_warn_once("Tone gray (desaturation)");
 	double add_r = t->red > 0 ? t->red : 0, add_g = t->green > 0 ? t->green : 0, add_b = t->blue > 0 ? t->blue : 0;
 	double sub_r = t->red < 0 ? -t->red : 0, sub_g = t->green < 0 ? -t->green : 0, sub_b = t->blue < 0 ? -t->blue : 0;
 	if (add_r + add_g + add_b > 0) { graphics_set_blend(1); graphics_fill(area, rgba(add_r, add_g, add_b, 255)); }
 	if (sub_r + sub_g + sub_b > 0) { graphics_set_blend(2); graphics_fill(area, rgba(sub_r, sub_g, sub_b, 255)); }
 	graphics_set_blend(0);
 }
+
+static float vp_gray(Drawable* d) { return (float)(((Viewport*)d)->tone->gray / 255.0); }
 
 static void vp_effects(Drawable* d, const Clip* area)
 {
@@ -129,6 +131,7 @@ static mrb_value vp_init(mrb_state* mrb, mrb_value self)
 	v->d.is_viewport = true;
 	v->d.viewport_area = vp_area;
 	v->d.viewport_effects = vp_effects;
+	v->d.viewport_gray = vp_gray;
 	mrb_data_init(self, v, &viewport_type);
 	graphics_add(&v->d);
 	return self;
@@ -258,12 +261,28 @@ static void sprite_draw_rows(Sprite* s, const RgssRect* sr, int ry0, int ry1, fl
 	}
 }
 
+/* The part of the source rect that shows inside clip, so that only that much of a huge picture is uploaded. */
+static RgssRect sprite_shown(const Sprite* s, const RgssRect* sr, float ox, float oy, const Clip* clip)
+{
+	if (s->angle != 0) return *sr;
+	float zx = (float)fabs(s->zoom_x), zy = (float)fabs(s->zoom_y), wave = (float)abs(s->wave_amp) + 1;
+	int x0 = (int)floorf((clip->x0 - wave - s->x - ox) / zx + s->ox), x1 = (int)ceilf((clip->x1 + wave - s->x - ox) / zx + s->ox);
+	int y0 = (int)floorf((clip->y0 - 1 - s->y - oy) / zy + s->oy), y1 = (int)ceilf((clip->y1 + 1 - s->y - oy) / zy + s->oy);
+	if (s->mirror != (s->zoom_x < 0)) { int t = x0; x0 = sr->width - x1; x1 = sr->width - t; }
+	if (s->zoom_y < 0) { int t = y0; y0 = sr->height - y1; y1 = sr->height - t; }
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > sr->width) x1 = sr->width;
+	if (y1 > sr->height) y1 = sr->height;
+	return (RgssRect){ sr->x + x0, sr->y + y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 };
+}
+
 static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 {
 	Sprite* s = (Sprite*)d;
 	if (!s->visible || s->opacity <= 0 || !s->bitmap || s->bitmap->disposed) return;
 	if (s->flash.hide && s->flash.remaining > 0) return;
-	if (s->zoom_x == 0 || s->zoom_y == 0) return;
+	if (s->zoom_x <= 0 || s->zoom_y <= 0) return;   /* RGSS draws nothing for a negative zoom */
 
 	/* Visible part of the source rect. */
 	Bitmap* b = s->bitmap;
@@ -274,10 +293,12 @@ static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 	if (sr.y + sr.height > b->height) sr.height = b->height - sr.y;
 	if (sr.width <= 0 || sr.height <= 0) return;
 
-	bitmap_sync_rect(b, sr.x, sr.y, sr.width, sr.height);
-	if (s->wave_amp != 0) rgss_warn_once("Sprite wave effect");
+	RgssRect shown = sprite_shown(s, &sr, ox, oy, clip);
+	if (shown.width <= 0 || shown.height <= 0) return;
+	bitmap_sync_rect(b, shown.x, shown.y, shown.width, shown.height);
 	if (s->tone->red != 0 || s->tone->green != 0 || s->tone->blue != 0 || s->tone->gray != 0)
-		rgss_warn_once("Sprite#tone");
+		graphics_set_tone(&(Tint){ (float)(s->tone->red / 255), (float)(s->tone->green / 255),
+		                           (float)(s->tone->blue / 255), (float)(s->tone->gray / 255) });
 
 	/* Sprite#color and a running flash both lerp toward a color; use the stronger one. */
 	const RgssColor* c = s->color;
@@ -288,8 +309,27 @@ static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 
 	graphics_set_blend(s->blend_type);
 	float alpha = s->opacity / 255.0f;
-	int bush = s->bush_depth > 0 ? (s->bush_depth < sr.height ? s->bush_depth : sr.height) : 0;
+	int bush = s->bush_depth > 0 ? (int)(s->bush_depth / s->zoom_y + 0.5) : 0;   /* it counts screen pixels */
+	if (bush > sr.height) bush = sr.height;
 	int split = sr.y + sr.height - bush;
+	if (s->wave_amp != 0 && s->angle == 0)
+	{
+		/* Strips between every 8th line of the screen, each shifted sideways along a sine wave. */
+		float zy = (float)s->zoom_y, length = s->wave_length ? (float)s->wave_length : 1.0f;
+		float top = s->y + oy - s->oy * zy, height = sr.height * zy;
+		for (float y = 0; y < height; )
+		{
+			float end = (floorf((top + y) / 8) + 1) * 8 - top;
+			if (end > height) end = height;
+			float shift = s->wave_amp < 0 ? -s->wave_amp
+				: floorf(sinf((float)(s->wave_phase * M_PI / 180.0) + y / length * (float)(M_PI * 2)) * s->wave_amp + 0.5f);
+			int r0 = sr.y + (int)(y / zy + 0.5f), r1 = sr.y + (int)(end / zy + 0.5f), cut = split < r0 ? r0 : split > r1 ? r1 : split;
+			if (r0 < cut) sprite_draw_rows(s, &sr, r0, cut, alpha, ox + shift, oy, clip, tint_rgb, blend);
+			if (cut < r1) sprite_draw_rows(s, &sr, cut, r1, alpha * s->bush_opacity / 255.0f, ox + shift, oy, clip, tint_rgb, blend);
+			y = end;
+		}
+		return;
+	}
 	sprite_draw_rows(s, &sr, sr.y, split, alpha, ox, oy, clip, tint_rgb, blend);
 	if (bush > 0)
 		sprite_draw_rows(s, &sr, split, sr.y + sr.height, alpha * s->bush_opacity / 255.0f, ox, oy, clip, tint_rgb, blend);
@@ -387,7 +427,7 @@ static mrb_value sp_update(mrb_state* mrb, mrb_value self)
 {
 	Sprite* s = sprite_get(mrb, self);
 	flash_update(&s->flash);
-	if (s->wave_amp != 0) s->wave_phase += s->wave_speed / 180.0;
+	if (s->wave_amp != 0 && s->wave_length != 0) s->wave_phase = fmod(s->wave_phase + (double)s->wave_speed / s->wave_length + 360.0, 360.0);
 	return mrb_nil_value();
 }
 

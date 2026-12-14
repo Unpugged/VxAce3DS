@@ -119,6 +119,12 @@ static void drop_px(Bitmap* b)
 	live_bytes -= (size_t)b->width * b->height * 4;
 }
 
+/* Whether a tile lies outside the part of the bitmap that has anything in it. */
+static bool tile_blank(const Bitmap* b, const BitmapTile* t)
+{
+	return t->x >= b->ink_x1 || t->y >= b->ink_y1 || t->x + t->w <= b->ink_x0 || t->y + t->h <= b->ink_y0;
+}
+
 /* Whether every tile that has ever been drawn has a current texture (tiles never drawn don't
  * need one, so dropping the pixels costs nothing until they are). */
 static bool gpu_current(const Bitmap* b)
@@ -126,6 +132,7 @@ static bool gpu_current(const Bitmap* b)
 	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
 	{
 		const BitmapTile* t = &b->tiles[i];
+		if (tile_blank(b, t)) continue;
 		if (t->created ? t->dirty : t->last_draw != 0) return false;
 	}
 	return true;
@@ -434,6 +441,8 @@ static void setup_tiles(Bitmap* b)
 			t->w = b->width - t->x < BITMAP_TILE ? b->width - t->x : BITMAP_TILE;
 			t->h = b->height - t->y < BITMAP_TILE ? b->height - t->y : BITMAP_TILE;
 			t->dirty = true;
+			t->dx1 = (short)t->w;
+			t->dy1 = (short)t->h;
 		}
 }
 
@@ -446,6 +455,7 @@ static Bitmap* bitmap_create(mrb_state* mrb, int w, int h, uint8_t* px)
 	b->height = h;
 	b->px = px ? px : px_alloc(mrb, (size_t)w * h * 4, true);
 	if (!b->px) { free(b); mrb_raisef(mrb, E_RUNTIME_ERROR, "out of memory for a %dx%d bitmap (%s)", w, h, bitmap_mem_report()); }
+	if (px) { b->ink_x1 = w; b->ink_y1 = h; }
 	live_count++;
 	live_bytes += (size_t)w * h * 4;
 	setup_tiles(b);
@@ -483,6 +493,20 @@ static int pow2(int v)
 	return p;
 }
 
+/* Notes a changed part of a tile, in tile coordinates. */
+static void tile_changed(BitmapTile* t, int x0, int y0, int x1, int y1)
+{
+	if (!t->dirty) { t->dx0 = (short)x0; t->dy0 = (short)y0; t->dx1 = (short)x1; t->dy1 = (short)y1; }
+	else
+	{
+		if (x0 < t->dx0) t->dx0 = (short)x0;
+		if (y0 < t->dy0) t->dy0 = (short)y0;
+		if (x1 > t->dx1) t->dx1 = (short)x1;
+		if (y1 > t->dy1) t->dy1 = (short)y1;
+	}
+	t->dirty = true;
+}
+
 /* Out of linear memory: delete tile textures not drawn this frame, least recently drawn first,
  * until `need` bytes plus some slack are free (the slack keeps it from running again for every
  * tile). Tiles whose bitmap still has its pixels go a little sooner: bringing those back is a
@@ -511,7 +535,7 @@ static void gpu_evict(size_t need)
 		if (!best) break;
 		C3D_TexDelete(&best->tex);
 		best->created = false;
-		best->dirty = true;
+		tile_changed(best, 0, 0, best->w, best->h);
 		n++;
 	}
 	if (n) log_printf("Freed %d off-screen tile textures (linear free %lu KB)\n",
@@ -522,13 +546,13 @@ static void gpu_evict(size_t need)
  * opaque (and has no padding, which must stay transparent), RGBA5551 when every pixel is fully
  * opaque or fully transparent, RGBA8 otherwise. Colours lose their low bits in the 16-bit
  * formats, which the 3DS screens' own depth hides. */
-static GPU_TEXCOLOR tile_format(const Bitmap* b, const BitmapTile* t)
+static GPU_TEXCOLOR tile_format(const Bitmap* b, const BitmapTile* t, int x0, int y0, int x1, int y1)
 {
 	bool opaque = true;
-	for (int y = 0; y < t->h; y++)
+	for (int y = y0; y < y1; y++)
 	{
 		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4 + 3;
-		for (int x = 0; x < t->w; x++)
+		for (int x = x0; x < x1; x++)
 		{
 			uint8_t a = row[x * 4];
 			if (a == 255) continue;
@@ -545,14 +569,16 @@ static size_t tex_bytes(int w, int h, GPU_TEXCOLOR fmt)
 	return (size_t)pow2(w) * pow2(h) * (fmt == GPU_RGBA8 ? 4 : 2);
 }
 
-typedef struct { const Bitmap* b; BitmapTile* t; GPU_TEXCOLOR fmt; } SwizzleJob;
+typedef struct { const Bitmap* b; BitmapTile* t; GPU_TEXCOLOR fmt; int x0, x1, top; } SwizzleJob;
 
-/* Converts rows [y0, y1) of a tile into its texture. The GPU reads 8x8 tiles with pixels in
- * Morton (Z) order; y0 is a multiple of 8, so each call writes one contiguous span of the
- * texture, which it flushes itself (cache maintenance doesn't reach across cores). */
+/* Converts rows [top + y0, top + y1) of a tile's columns [x0, x1) into its texture. The GPU reads 8x8
+ * tiles with pixels in Morton (Z) order; top, y0 and x0 are multiples of 8, so each call has its own span
+ * of the texture, which it flushes itself (cache maintenance doesn't reach across cores). */
 static void swizzle_rows(void* ctx, int y0, int y1)
 {
 	const SwizzleJob* j = ctx;
+	y0 += j->top;
+	y1 += j->top;
 	const Bitmap* b = j->b;
 	const BitmapTile* t = j->t;
 	const GPU_TEXCOLOR fmt = j->fmt;
@@ -564,7 +590,7 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
 		const u32 base = ((y >> 3) * (tw >> 3)) << 6;
 		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
-		for (int x = 0; x < t->w; x++)
+		for (int x = j->x0; x < j->x1; x++)
 		{
 			const uint8_t* s = row + x * 4;
 			u32 off = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
@@ -582,7 +608,6 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 			}
 		}
 	}
-	if (y0 > 0)
 	{
 		const size_t bpp = fmt == GPU_RGBA8 ? 4 : 2;
 		const size_t row_bytes = (size_t)tw * 8 * bpp;   /* one row of 8x8 tiles */
@@ -600,7 +625,17 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		t->failed_at = draw_frame;
 		return;
 	}
-	GPU_TEXCOLOR fmt = tile_format(b, t);
+	/* Only what changed, as long as the texture's format can still hold it. */
+	int x0 = t->dx0 & ~7, y0 = t->dy0 & ~7, x1 = t->dx1, y1 = t->dy1;
+	GPU_TEXCOLOR fmt = t->created && t->tex.fmt == GPU_RGBA8 ? GPU_RGBA8 : tile_format(b, t, x0, y0, x1, y1);
+	if (t->created && t->tex.fmt == GPU_RGBA5551 && fmt == GPU_RGB565) fmt = GPU_RGBA5551;
+	if (!t->created || t->tex.fmt != fmt || (x0 == 0 && y0 == 0 && x1 == t->w && y1 == t->h))
+	{
+		x0 = y0 = 0;
+		x1 = t->w;
+		y1 = t->h;
+		fmt = tile_format(b, t, x0, y0, x1, y1);
+	}
 	if (t->created && t->tex.fmt != fmt)
 	{
 		defer_tex_delete(&t->tex);
@@ -626,9 +661,8 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		t->created = true;
 	}
 
-	SwizzleJob job = { b, t, fmt };
-	worker_rows(swizzle_rows, &job, t->h, t->w);
-	C3D_TexFlush(&t->tex);
+	SwizzleJob job = { b, t, fmt, x0, x1, y0 };
+	worker_rows(swizzle_rows, &job, y1 - y0, x1 - x0);
 	t->dirty = false;
 	t->failed_at = 0;
 }
@@ -649,6 +683,8 @@ void bitmap_sync_rect(Bitmap* b, int x, int y, int w, int h)
 			BitmapTile* t = &b->tiles[ty * b->tiles_x + tx];
 			/* Stamp first, so making room for this tile can't evict it or its neighbours. */
 			t->last_draw = draw_frame;
+			t->blank = tile_blank(b, t);
+			if (t->blank) continue;
 			/* After a failed upload, retry only every 30 frames: a failing image reload costs a file decode. */
 			if (t->dirty && (!t->failed_at || draw_frame - t->failed_at >= 30)) upload_tile(b, t);
 		}
@@ -659,14 +695,35 @@ void bitmap_sync(Bitmap* b)
 	bitmap_sync_rect(b, 0, 0, b->width, b->height);
 }
 
-void bitmap_mark_dirty(Bitmap* b, int x, int y, int w, int h)
+static void tiles_changed(Bitmap* b, int x, int y, int w, int h)
 {
 	if (w <= 0 || h <= 0) return;
-	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+	for (int ty = y / BITMAP_TILE; ty <= (y + h - 1) / BITMAP_TILE && ty < b->tiles_y; ty++)
+		for (int tx = x / BITMAP_TILE; tx <= (x + w - 1) / BITMAP_TILE && tx < b->tiles_x; tx++)
+		{
+			BitmapTile* t = &b->tiles[ty * b->tiles_x + tx];
+			int x0 = x - t->x, y0 = y - t->y, x1 = x0 + w, y1 = y0 + h;
+			tile_changed(t, x0 > 0 ? x0 : 0, y0 > 0 ? y0 : 0, x1 < t->w ? x1 : t->w, y1 < t->h ? y1 : t->h);
+		}
+}
+
+void bitmap_mark_dirty(Bitmap* b, int x, int y, int w, int h)
+{
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > b->width) w = b->width - x;
+	if (y + h > b->height) h = b->height - y;
+	if (w <= 0 || h <= 0) return;
+	tiles_changed(b, x, y, w, h);
+	if (b->ink_x0 >= b->ink_x1)
 	{
-		BitmapTile* t = &b->tiles[i];
-		if (x < t->x + t->w && x + w > t->x && y < t->y + t->h && y + h > t->y) t->dirty = true;
+		b->ink_x0 = x; b->ink_y0 = y; b->ink_x1 = x + w; b->ink_y1 = y + h;
+		return;
 	}
+	if (x < b->ink_x0) b->ink_x0 = x;
+	if (y < b->ink_y0) b->ink_y0 = y;
+	if (x + w > b->ink_x1) b->ink_x1 = x + w;
+	if (y + h > b->ink_y1) b->ink_y1 = y + h;
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -945,8 +1002,16 @@ static mrb_value bm_gradient_fill_rect(mrb_state* mrb, mrb_value self)
 static mrb_value bm_clear(mrb_state* mrb, mrb_value self)
 {
 	Bitmap* b = bitmap_get(mrb, self);
-	memset(bitmap_pixels_w(mrb, b), 0, (size_t)b->width * b->height * 4);
-	bitmap_mark_dirty(b, 0, 0, b->width, b->height);
+	/* Games clear whole-screen bitmaps every frame to redraw one gauge on them: only touch what's drawn. */
+	uint8_t* px = bitmap_pixels_w(mrb, b);
+	int w = b->ink_x1 - b->ink_x0, h = b->ink_y1 - b->ink_y0;
+	if (w > 0 && h > 0)
+	{
+		if (w == b->width) memset(px + (size_t)b->ink_y0 * w * 4, 0, (size_t)w * h * 4);
+		else for (int y = b->ink_y0; y < b->ink_y1; y++) memset(px + ((size_t)y * b->width + b->ink_x0) * 4, 0, (size_t)w * 4);
+		tiles_changed(b, b->ink_x0, b->ink_y0, w, h);
+	}
+	b->ink_x0 = b->ink_y0 = b->ink_x1 = b->ink_y1 = 0;
 	return self;
 }
 
@@ -1014,45 +1079,123 @@ static mrb_value bm_hue_change(mrb_state* mrb, mrb_value self)
 	return self;
 }
 
-/* blur: one 3x3 box-blur pass (what RGSS3's blur looks like). */
-static void box_blur(mrb_state* mrb, Bitmap* b)
+typedef struct { const uint32_t* src; uint32_t* out; int w, h, n; const int *cos, *sin; } BlurJob;
+
+/* Each pixel becomes the average of the 3x3 around it; past the edge, the edge repeats. */
+static void blur_rows(void* ctx, int y0, int y1)
 {
-	int w = b->width, h = b->height;
-	const uint8_t* src = bitmap_pixels_w(mrb, b);
-	uint8_t* out = px_alloc(mrb, (size_t)w * h * 4, false);
-	if (!out) { rgss_warn_once("blur skipped (out of memory)"); return; }
-	for (int y = 0; y < h; y++)
+	const BlurJob* j = ctx;
+	const int w = j->w;
+	for (int y = y0; y < y1; y++)
+	{
+		const uint32_t* b = j->src + (size_t)y * w;
+		const uint32_t* a = y > 0 ? b - w : b;
+		const uint32_t* c = y < j->h - 1 ? b + w : b;
+		uint32_t* out = j->out + (size_t)y * w;
+		/* Column sums, two channels at a time in 16-bit halves. */
+#define COL_RB(x) ((a[x] & 0xFF00FF) + (b[x] & 0xFF00FF) + (c[x] & 0xFF00FF))
+#define COL_GA(x) ((a[x] >> 8 & 0xFF00FF) + (b[x] >> 8 & 0xFF00FF) + (c[x] >> 8 & 0xFF00FF))
+		uint32_t l0 = COL_RB(0), l1 = COL_GA(0), m0 = l0, m1 = l1;
 		for (int x = 0; x < w; x++)
 		{
-			int sum[4] = { 0 }, n = 0;
-			for (int yy = y - 1; yy <= y + 1; yy++)
-				for (int xx = x - 1; xx <= x + 1; xx++)
-				{
-					if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-					const uint8_t* p = src + ((size_t)yy * w + xx) * 4;
-					for (int i = 0; i < 4; i++) sum[i] += p[i];
-					n++;
-				}
-			uint8_t* d = out + ((size_t)y * w + x) * 4;
-			for (int i = 0; i < 4; i++) d[i] = (uint8_t)(sum[i] / n);
+			int right = x < w - 1 ? x + 1 : x;
+			uint32_t r0 = COL_RB(right), r1 = COL_GA(right);
+			uint32_t rb = l0 + m0 + r0, ga = l1 + m1 + r1;
+			/* * 7282 >> 16 is / 9 for sums of nine bytes */
+			out[x] = ((rb & 0xFFFF) * 7282 >> 16) | ((ga & 0xFFFF) * 7282 >> 16) << 8
+			       | ((rb >> 16) * 7282 >> 16) << 16 | ((ga >> 16) * 7282 >> 16) << 24;
+			l0 = m0; l1 = m1; m0 = r0; m1 = r1;
 		}
+#undef COL_RB
+#undef COL_GA
+	}
+}
+
+/* Past the edge, the picture continues mirrored. */
+static inline int mirrored(int v, int n)
+{
+	if (v < 0) v = -v - 1;
+	v %= 2 * n;
+	return v >= n ? 2 * n - 1 - v : v;
+}
+
+#define RADIAL_MAX 100
+
+/* Each pixel becomes the average of n copies of the picture turned around its middle. */
+static void radial_rows(void* ctx, int y0, int y1)
+{
+	const BlurJob* j = ctx;
+	const int w = j->w, h = j->h, n = j->n;
+	const uint32_t inverse = (1u << 20) / n + 1;
+	int sx[RADIAL_MAX], sy[RADIAL_MAX];   /* where each copy is read, 16.16 */
+	for (int y = y0; y < y1; y++)
+	{
+		uint32_t* out = j->out + (size_t)y * w;
+		for (int i = 0; i < n; i++)
+		{
+			/* From the middle, (w-1)/2 and (h-1)/2; halves are kept by doubling. */
+			int dx = -(w - 1), dy = 2 * y - (h - 1);
+			sx[i] = (int)(((long long)dx * j->cos[i] - (long long)dy * j->sin[i]) / 2) + (w - 1) * 32768 + 32768;
+			sy[i] = (int)(((long long)dx * j->sin[i] + (long long)dy * j->cos[i]) / 2) + (h - 1) * 32768 + 32768;
+		}
+		for (int x = 0; x < w; x++)
+		{
+			uint32_t rb = 0, ga = 0;
+			for (int i = 0; i < n; i++)
+			{
+				int px = sx[i] >> 16, py = sy[i] >> 16;
+				sx[i] += j->cos[i];
+				sy[i] += j->sin[i];
+				if ((unsigned)px >= (unsigned)w) px = mirrored(px, w);
+				if ((unsigned)py >= (unsigned)h) py = mirrored(py, h);
+				uint32_t p = j->src[(size_t)py * w + px];
+				rb += p & 0xFF00FF;
+				ga += p >> 8 & 0xFF00FF;
+			}
+			out[x] = ((rb & 0xFFFF) * inverse >> 20) | ((ga & 0xFFFF) * inverse >> 20) << 8
+			       | ((rb >> 16) * inverse >> 20) << 16 | ((ga >> 16) * inverse >> 20) << 24;
+		}
+	}
+}
+
+/* Runs a blur into a new pixel buffer. */
+static void blur_with(mrb_state* mrb, Bitmap* b, worker_fn fn, BlurJob* job)
+{
+	job->w = b->width;
+	job->h = b->height;
+	job->src = (const uint32_t*)bitmap_pixels_w(mrb, b);
+	job->out = px_alloc(mrb, (size_t)job->w * job->h * 4, false);
+	if (!job->out) { rgss_warn_once("blur skipped (out of memory)"); return; }
+	worker_rows(fn, job, job->h, job->w);
 	free(b->px);
-	b->px = out;
-	bitmap_mark_dirty(b, 0, 0, w, h);
+	b->px = (uint8_t*)job->out;
+	bitmap_mark_dirty(b, 0, 0, job->w, job->h);
 }
 
 static mrb_value bm_blur(mrb_state* mrb, mrb_value self)
 {
-	box_blur(mrb, bitmap_get(mrb, self));
+	BlurJob job = { 0 };
+	blur_with(mrb, bitmap_get(mrb, self), blur_rows, &job);
 	return self;
 }
 
+/* radial_blur(angle, division): `division` copies spread evenly over `angle` degrees. */
 static mrb_value bm_radial_blur(mrb_state* mrb, mrb_value self)
 {
-	mrb_int angle, division;
-	mrb_get_args(mrb, "ii", &angle, &division);
-	rgss_warn_once("Bitmap#radial_blur (approximated with blur)");
-	box_blur(mrb, bitmap_get(mrb, self));
+	mrb_int angle, n;
+	mrb_get_args(mrb, "ii", &angle, &n);
+	Bitmap* b = bitmap_get(mrb, self);
+	if (n < 2) n = 2;
+	if (n > RADIAL_MAX) n = RADIAL_MAX;
+	int c[RADIAL_MAX], s[RADIAL_MAX];
+	for (int i = 0; i < n; i++)
+	{
+		double a = (-angle / 2.0 + (double)i * angle / (n - 1)) * M_PI / 180.0;
+		c[i] = (int)lround(cos(a) * 65536);
+		s[i] = (int)lround(sin(a) * 65536);
+	}
+	BlurJob job = { .n = (int)n, .cos = c, .sin = s };
+	blur_with(mrb, b, radial_rows, &job);
 	return self;
 }
 
