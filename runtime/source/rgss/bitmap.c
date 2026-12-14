@@ -48,6 +48,7 @@ static void defer_tex_delete(C3D_Tex* tex)
 		{
 			/* No room to queue it: delete it now (at worst one frame shows a stale texel, not a crash). */
 			log_printf("Warning: couldn't queue a texture deletion; deleting it now\n");
+			worker_wait();
 			C3D_TexDelete(tex);
 			return;
 		}
@@ -404,6 +405,7 @@ static void release(Bitmap* b)
 	list_remove(b);
 	for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
 		if (b->tiles[i].created) defer_tex_delete(&b->tiles[i].tex);
+	if (b->last_draw == draw_frame) worker_wait();   /* the list being drawn points at the textures */
 	free(b->tiles);
 	b->tiles = NULL;
 	b->tiles_x = b->tiles_y = 0;

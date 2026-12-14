@@ -4,6 +4,7 @@
  * changes, so it costs no GPU time and nothing at all while it's closed. All of its memory is
  * allocated when it opens and freed when it closes. */
 #include "ctlpanel.h"
+#include "worker.h"
 
 #include <3ds.h>
 #include <stdarg.h>
@@ -548,6 +549,7 @@ static void show(u16* fb)
 
 static void run_panel(void)
 {
+	worker_wait();   /* aptMainLoop below may hand the GPU to the HOME Menu */
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const size_t size = W * H * sizeof(u16);
 	/* GPU memory has room to spare; the main heap may not. */

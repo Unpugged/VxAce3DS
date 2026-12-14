@@ -2,6 +2,12 @@
  * Renderer. The scene is drawn at the game's own resolution into an off-screen texture
  * (game_tex), which is then scaled onto the 400x240 top screen. Freeze/transition keep a
  * copy (frozen_tex) and crossfade from it.
+ *
+ * Drawing is split between two CPU cores. The main one walks the game's sprites and tilemaps and
+ * writes down the rectangles to draw (graphics_draw_quad and friends only record); then it goes
+ * back to the game's scripts while the helper thread (worker.h) hands that list to the GPU. Only
+ * one side uses citro2d/citro3d at a time: anything here that touches them, or what the list
+ * points at, calls worker_wait first.
  */
 #include <3ds.h>
 #include <citro2d.h>
@@ -14,6 +20,7 @@
 #include "log.h"
 #include "pgo.h"
 #include "prof.h"
+#include "worker.h"
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
 #include "rgss/input.h"
@@ -31,7 +38,6 @@ static bool targets_ready, frozen;
 static unsigned frame_count;
 static int screen_w = 544, screen_h = 416;
 static int brightness = 255;
-static int current_blend = -1;
 
 /* On-screen notice (graphics_notice), drawn with the system font. */
 static C2D_TextBuf notice_buf;
@@ -41,6 +47,23 @@ static bool notice_active;
 
 static Drawable** list;
 static int list_count, list_cap;
+
+/* What to draw this frame, in order. */
+typedef struct
+{
+	enum { CMD_QUAD, CMD_RECT, CMD_CLIP, CMD_BLEND } op;
+	union
+	{
+		Quad quad;
+		struct { Clip area; u32 color; } rect;
+		Clip clip;   /* for the quads that follow */
+		int blend;
+	};
+} Cmd;
+static Cmd* cmds;
+static int cmd_count, cmd_cap;
+static int list_blend;   /* the state at the end of the list so far */
+static Clip list_clip;
 static unsigned next_serial;
 
 /* Without mruby there are no bitmaps; bitmap.c overrides this when linked. */
@@ -95,6 +118,8 @@ static bool create_targets(void)
 	return true;
 }
 
+static void gpu_blend(int type);
+
 static C3D_Tex missing_tex;
 
 bool graphics_init(void)
@@ -118,6 +143,7 @@ C3D_Tex* graphics_missing_tex(void) { return &missing_tex; }
 
 void graphics_notice(const char* text, float seconds)
 {
+	worker_wait();
 	if (!notice_buf && !(notice_buf = C2D_TextBufNew(256))) return;
 	C2D_TextBufClear(notice_buf);
 	if (!C2D_TextParse(&notice_text, notice_buf, text)) return;
@@ -143,7 +169,7 @@ static void draw_notice(void)
 	C2D_TextGetDimensions(&notice_text, scale, scale, &w, &h);
 	float bw = w + pad * 2, bh = h + pad * 2;
 	float bx = (TOP_W - bw) / 2, by = TOP_H - bh - 8;
-	graphics_set_blend(0);
+	gpu_blend(0);
 	C2D_DrawRectSolid(bx, by, 0.9f, bw, bh, C2D_Color32(0, 0, 0, (u8)(200 * a)));
 	C2D_DrawText(&notice_text, C2D_WithColor | C2D_AlignCenter, TOP_W / 2.0f, by + pad, 1.0f, scale, scale,
 	             C2D_Color32(0xFF, 0xE0, 0x60, (u8)(255 * a)));
@@ -151,10 +177,14 @@ static void draw_notice(void)
 
 void graphics_exit(void)
 {
+	worker_wait();
 	destroy_targets();
 	C3D_TexDelete(&missing_tex);
 	if (notice_buf) { C2D_TextBufDelete(notice_buf); notice_buf = NULL; }
 	notice_active = false;
+	free(cmds);
+	cmds = NULL;
+	cmd_count = cmd_cap = 0;
 	free(list);
 	list = NULL;
 	list_count = list_cap = 0;
@@ -219,9 +249,64 @@ static int by_z(const void* a, const void* b)
 	return x->serial < y->serial ? -1 : x->serial > y->serial;
 }
 
-/* ---------------------------------------------------------------- primitives */
+/* ---------------------------------------------------------------- recording */
+
+static Cmd* add_cmd(int op)
+{
+	if (cmd_count == cmd_cap)
+	{
+		/* Plain realloc: no eviction while the frame is being put together. */
+		int cap = cmd_cap ? cmd_cap * 2 : 2048;
+		Cmd* grown = realloc(cmds, cap * sizeof(Cmd));
+		if (!grown)
+		{
+			static bool logged;
+			if (!logged) log_printf("Out of memory for the draw list: parts of the picture are missing\n");
+			logged = true;
+			return NULL;
+		}
+		cmds = grown;
+		cmd_cap = cap;
+	}
+	Cmd* c = &cmds[cmd_count++];
+	c->op = op;
+	return c;
+}
 
 void graphics_set_blend(int type)
+{
+	if (type == list_blend) return;
+	Cmd* c = add_cmd(CMD_BLEND);
+	if (c) list_blend = c->blend = type;
+}
+
+void graphics_draw_quad(const Quad* q, const Clip* clip)
+{
+	if (q->angle == 0 && (q->x >= clip->x1 || q->y >= clip->y1 || q->x + q->w <= clip->x0 || q->y + q->h <= clip->y0)) return;
+	if (memcmp(clip, &list_clip, sizeof(Clip)) != 0)
+	{
+		Cmd* c = add_cmd(CMD_CLIP);
+		if (!c) return;
+		c->clip = list_clip = *clip;
+	}
+	Cmd* c = add_cmd(CMD_QUAD);
+	if (c) c->quad = *q;
+}
+
+void graphics_fill(const Clip* a, u32 color)
+{
+	if (a->x1 <= a->x0 || a->y1 <= a->y0) return;
+	Cmd* c = add_cmd(CMD_RECT);
+	if (!c) return;
+	c->rect.area = *a;
+	c->rect.color = color;
+}
+
+/* ---------------------------------------------------------------- drawing (helper thread) */
+
+static int current_blend = -1;
+
+static void gpu_blend(int type)
 {
 	if (type == current_blend) return;
 	C2D_Flush();
@@ -241,7 +326,7 @@ void graphics_set_blend(int type)
 	current_blend = type;
 }
 
-void graphics_draw_quad(const Quad* q, const Clip* clip)
+static void gpu_quad(const Quad* q, const Clip* clip)
 {
 	Tex3DS_SubTexture sub;
 	C2D_DrawParams p;
@@ -279,10 +364,25 @@ void graphics_draw_quad(const Quad* q, const Clip* clip)
 	C2D_DrawImage(img, &p, &tint);
 }
 
-void graphics_fill(const Clip* a, u32 color)
+static void gpu_list(void)
 {
-	if (a->x1 <= a->x0 || a->y1 <= a->y0) return;
-	C2D_DrawRectSolid(a->x0, a->y0, 0.5f, a->x1 - a->x0, a->y1 - a->y0, color);
+	C2D_TargetClear(game_target, BLACK);
+	C2D_SceneBegin(game_target);
+	gpu_blend(0);
+	Clip clip = { 0, 0, 0, 0 };
+	for (const Cmd *c = cmds, *end = cmds + cmd_count; c < end; c++)
+		switch (c->op)
+		{
+		case CMD_QUAD: gpu_quad(&c->quad, &clip); break;
+		case CMD_CLIP: clip = c->clip; break;
+		case CMD_BLEND: gpu_blend(c->blend); break;
+		case CMD_RECT:
+		{
+			const Clip* a = &c->rect.area;
+			C2D_DrawRectSolid(a->x0, a->y0, 0.5f, a->x1 - a->x0, a->y1 - a->y0, c->rect.color);
+			break;
+		}
+		}
 }
 
 /* ---------------------------------------------------------------- scene */
@@ -319,11 +419,12 @@ static void render_viewport(Drawable* vp, const Clip* screen, Drawable** childre
 	graphics_set_blend(0);
 }
 
-static void render_scene(void)
+/* Fills in the draw list. */
+static void record_scene(void)
 {
-	C2D_TargetClear(game_target, BLACK);
-	C2D_SceneBegin(game_target);
-	graphics_set_blend(0);
+	cmd_count = 0;
+	list_blend = 0;
+	list_clip = (Clip){ 0, 0, 0, 0 };
 	Clip screen = { 0, 0, (float)screen_w, (float)screen_h };
 
 	/* Top level: viewports and viewport-less drawables, by z. Children are grouped after them. */
@@ -377,12 +478,22 @@ static void game_rect(C2D_DrawParams* p)
 	p->depth = 0.5f;
 }
 
-/* Shows `base`, with `overlay` on top at overlay_alpha (0..1), then applies brightness. */
-static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
+/* One frame for the helper thread: draw the list to game_tex if `scene`, show `base` with `overlay`
+ * on top at overlay_alpha (0..1), then apply brightness. */
+static struct
+{
+	bool scene;
+	C3D_Tex *base, *overlay;
+	float overlay_alpha;
+	int brightness;
+	u64 ticks;   /* time it took */
+} job;
+
+static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, int brightness)
 {
 	C2D_TargetClear(top, BLACK);
 	C2D_SceneBegin(top);
-	graphics_set_blend(0);
+	gpu_blend(0);
 
 	C2D_DrawParams p;
 	game_rect(&p);
@@ -403,25 +514,48 @@ static void present(C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
 	draw_notice();
 }
 
+static void draw_frame(void* arg)
+{
+	(void)arg;
+	u64 t = svcGetSystemTick();
+	current_blend = -1;
+	if (job.scene) gpu_list();
+	present(job.base, job.overlay, job.overlay_alpha, job.brightness);
+	C3D_FrameEnd(0);
+	job.ticks = svcGetSystemTick() - t;
+}
+
+/* Sends off the frame begin_frame started. */
+static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha)
+{
+	job.scene = scene;
+	job.base = base;
+	job.overlay = overlay;
+	job.overlay_alpha = overlay_alpha;
+	job.brightness = brightness;
+	worker_start(draw_frame, NULL);
+}
+
 /* At most one frame per screen refresh, but a late frame doesn't wait for the next refresh on top:
  * C3D_FRAME_SYNCDRAW always does, which cost a slow game up to 16 ms a frame. The finished image
  * still only replaces the old one at a refresh. */
 static void begin_frame(void)
 {
 	static u32 last_refresh;
+	worker_wait();
 	C3D_FrameBegin(C3D_FrameCounter(0) == last_refresh ? C3D_FRAME_SYNCDRAW : 0);
 	last_refresh = C3D_FrameCounter(0);
 	bitmap_free_pending();
-	current_blend = -1;
 }
 
 #ifdef HAVE_MRUBY
 void mrb_eval_cache_stats(unsigned* hits, unsigned* misses);   /* mruby-eval (patched) */
 #endif
 
-/* Frame timing, logged every 300 frames: time in game code (between updates), building the
- * scene, and waiting in FrameBegin/FrameEnd (vsync plus GPU). */
-static u64 t_last_end, t_script, t_build, t_wait, t_log;
+/* Frame timing, logged every 300 frames: time in game code (between updates), listing what to
+ * draw, and waiting for the last frame (helper thread, GPU and vsync). "core2" is the helper
+ * thread's time, which runs alongside the game code. */
+static u64 t_last_end, t_script, t_build, t_wait, t_helper, t_log;
 static int t_frames;
 
 static void timing_log(void)
@@ -440,32 +574,28 @@ static void timing_log(void)
 	hits -= last_hits; misses -= last_misses;
 	last_hits = h; last_misses = m;
 #endif
-	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (C3D cpu %.1f gpu %.1f)  evals %u mem %u slow\n", t_frames,
-	           t_script * ms, t_build * ms, t_wait * ms, C3D_GetProcessingTime(), C3D_GetDrawingTime(), hits, misses);
+	log_printf("frames %d, ms each: script %.1f  draw %.1f  wait %.1f  (core2 %.1f gpu %.1f)  evals %u mem %u slow\n", t_frames,
+	           t_script * ms, t_build * ms, t_wait * ms, t_helper * ms, C3D_GetDrawingTime(), hits, misses);
 	t_frames = 0;
-	t_script = t_build = t_wait = 0;
+	t_script = t_build = t_wait = t_helper = 0;
 }
 
 bool graphics_update(void)
 {
-	if (!aptMainLoop()) return false;
 	u64 t0 = svcGetSystemTick();
+	worker_wait();   /* aptMainLoop may hand the GPU to the HOME Menu */
+	t_helper += job.ticks;
+	job.ticks = 0;
+	if (!aptMainLoop()) return false;
 	if (t_last_end) t_script += t0 - t_last_end;
 	loadscreen_frame(t_last_end ? (double)(t0 - t_last_end) * 1000.0 / SYSCLOCK_ARM11 : 1e9);
 	begin_frame();
 	u64 t1 = svcGetSystemTick();
-	if (frozen)
-		present(&frozen_tex, NULL, 0);
-	else
-	{
-		render_scene();
-		present(&game_tex, NULL, 0);
-	}
-	u64 t2 = svcGetSystemTick();
-	C3D_FrameEnd(0);
+	if (!frozen) record_scene();
+	submit_frame(!frozen, frozen ? &frozen_tex : &game_tex, NULL, 0);
 	t_last_end = svcGetSystemTick();
-	t_wait += (t1 - t0) + (t_last_end - t2);
-	t_build += t2 - t1;
+	t_wait += t1 - t0;
+	t_build += t_last_end - t1;
 	timing_log();
 	prof_frame();
 	frame_count++;
@@ -483,6 +613,7 @@ bool graphics_update(void)
 void graphics_freeze(void)
 {
 	if (frozen) return;
+	worker_wait();
 	/* Wait for the GPU to finish the last frame, then copy it: same size, same tiled layout. */
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_FrameEnd(0);
@@ -499,11 +630,11 @@ bool graphics_transition(int duration)
 	frozen = false;
 	for (int i = 1; i <= duration; i++)
 	{
+		worker_wait();
 		if (!aptMainLoop()) return false;
 		begin_frame();
-		render_scene();
-		present(&game_tex, &frozen_tex, 1.0f - (float)i / duration);
-		C3D_FrameEnd(0);
+		record_scene();
+		submit_frame(true, &game_tex, &frozen_tex, 1.0f - (float)i / duration);
 		frame_count++;
 	}
 	return true;
