@@ -43,7 +43,8 @@ MRuby::CrossBuild.new('3ds') do |conf|
     # too small for a full RGSS3 game, and every method miss scans whole method tables. These
     # change mrb_state's layout: keep them in step with MRUBY_DEFINES in the Makefile.
     cc.defines += %w[__3DS__ MRB_UTF8_STRING MRB_SYMBOL_MAX=0
-                     MRB_METHOD_CACHE_SIZE=4096 MRB_CONST_CACHE_SIZE=1024 MRB_IV_CACHE_SIZE=4096]
+                     MRB_METHOD_CACHE_SIZE=4096 MRB_CONST_CACHE_SIZE=1024 MRB_IV_CACHE_SIZE=4096
+                     MRB_STR_LENGTH_MAX=0 MRB_ARY_LENGTH_MAX=0]   # no limit, as in CRuby: save files pass 1 MB
   end
 
   conf.cxx do |cxx|

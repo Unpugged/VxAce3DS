@@ -47,9 +47,11 @@ What it changes, besides the `command.rb` fix above:
   the optimizer off for everything an eval compiles, and RGSS games load all their scripts through eval, so every `+`, `<`,
   `==` and `[]` in them was a full method call instead of one instruction.
 - `mrbgems/mruby-pack/src/pack.c`: with `MRB_USE_BIGINT`, unpacking 32-bit unsigned and 64-bit values returns a
-  Bignum, as Ruby 1.9 does, rather than raising.
+  Bignum, as Ruby 1.9 does, rather than raising. Packing one takes its low bits, as CRuby does, where upstream raised.
 - `src/class.c`: `initialize`, `initialize_copy` and `respond_to_missing?` defined on a singleton class stay public,
   as in CRuby (`def self.initialize`).
+- `src/class.c`: `mrb_class_name` returns a terminated string. Class names share their buffer with the names of nested
+  classes, which wrote `::` over the terminator, so `Outer::Inner` became `Outer::Inner::`. Upstream bug, worth reporting.
 - `src/kernel.c`: a bare `raise` re-raises `$!`, as in CRuby, rather than raising a blank RuntimeError.
 - `src/load.c`: each place that rejects an irep record logs why (`LOADFAIL`) to stderr.
 - `src/symbol.c`: the symbol hash table grows with the number of symbols and stores full links. Upstream has 256 fixed

@@ -8,6 +8,7 @@ extern const char* const rgss_image_exts[];
 /*
  * Finds a game file the way RGSS does: "Graphics/Titles1/Book" -> romfs:/Graphics/Titles1/Book.png.
  * Backslashes are accepted. `exts` is a NULL-terminated list tried after the exact name.
+ * Files the game wrote (save screenshots, for example) come first, as with File and load_data.
  */
 bool rgss_find_file(const char* name, const char* const* exts, char* out, size_t size);
 
@@ -17,6 +18,7 @@ bool rgss_find_file(const char* name, const char* const* exts, char* out, size_t
  * developing. No trailing slash.
  */
 extern char rgss_game_root[256];
+const char* rgss_save_dir(void);   /* where the game's own writes go (io.c) */
 void rgss_set_game_root(const char* root);
 
 /*

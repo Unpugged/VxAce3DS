@@ -332,6 +332,45 @@ class Module
   end
 end
 
+# The widely shared Bitmap export script ("Bitmap Export" by Zeus81, and its copies) reads and writes a
+# bitmap's pixels at its address in RGSS's memory, through RtlMoveMemory. Games use it to put a screenshot
+# in each save. When a script defines those methods, put ours in their place. A later redefinition wins.
+class Bitmap
+  def __vx_get_data
+    __bytes(0)
+  end
+
+  def __vx_set_data(data)
+    __set_bytes(data)
+  end
+
+  def __vx_get_data_ptr
+    data = __bytes(0)
+    def data.free; end
+    return data unless block_given?
+    yield data
+  end
+
+  def __vx_export_png(filename)
+    chunk = lambda { |s| [s.bytesize - 4].pack("N") + s + [Zlib.crc32(s)].pack("N") }
+    File.open(filename, "wb") do |f|
+      f.write("\x89PNG\r\n\x1a\n")
+      f.write(chunk.call("IHDR" + [width, height, 8, 6, 0, 0, 0].pack("N2C5")))
+      f.write(chunk.call("IDAT" + Zlib::Deflate.deflate(__bytes(1))))
+      f.write(chunk.call("IEND"))
+    end
+  end
+
+  def self.method_added(name)
+    super
+    return unless name == :get_data || name == :set_data || name == :get_data_ptr || name == :export_png
+    @__vx_swapped ||= {}
+    return if @__vx_swapped[name] || !method_defined?(:last_row_address)
+    @__vx_swapped[name] = true
+    alias_method name, :"__vx_#{name}"
+  end
+end
+
 # LonaRPG's FileGetter.read_EventLib checks each library event for a duplicate name by walking
 # every event seen so far: about 800,000 block calls for its 1,262 events, minutes on the 3DS.
 # Same result and the same errors, with a hash lookup instead.

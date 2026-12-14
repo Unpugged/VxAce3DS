@@ -36,6 +36,7 @@
 
 static char save_dir[256] = "sdmc:/rpgcia/saves";
 
+const char* rgss_save_dir(void) { return save_dir; }
 void rgss_set_save_dir(const char* dir) { snprintf(save_dir, sizeof(save_dir), "%s", dir); }
 
 static struct RClass *io_error, *eof_error, *enoent_class, *eacces_class;
@@ -280,7 +281,8 @@ static mrb_value file_read(mrb_state* mrb, mrb_value self)
 	mrb_value s = mrb_str_new(mrb, NULL, end > pos ? end - pos : 0);
 	size_t want = end > pos ? (size_t)(end - pos) : 0;
 	mrb_value pv = mrb_iv_get(mrb, self, mrb_intern_lit(mrb, "@path"));
-	snprintf(last_read_path, sizeof(last_read_path), "%s", mrb_string_p(pv) ? RSTRING_PTR(pv) : "?");
+	snprintf(last_read_path, sizeof(last_read_path), "%.*s", mrb_string_p(pv) ? (int)RSTRING_LEN(pv) : 1,
+		mrb_string_p(pv) ? RSTRING_PTR(pv) : "?");
 	/* A short read cuts the text off (JSON.decode then gives nil); read_chunked logs and retries. */
 	size_t got = want ? read_chunked(f->fp, pos, RSTRING_PTR(s), want, last_read_path) : 0;
 	if (got < want)
@@ -421,6 +423,9 @@ static mrb_value f_mtime(mrb_state* mrb, mrb_value self)
 	/* libctru's stat() leaves timestamps at 0 on the SD card; ask the archive instead.
 	 * (VX Ace picks the newest save by mtime.) */
 	u64 t = 0;
+	/* RomFS has no dates: libctru gives the time the game was started. Saves packed with the game would
+	 * then always look newer than the ones made since, so call them older than any file on the SD card. */
+	if (strncmp(real, "romfs:", 6) == 0) st.st_mtime = 946684799;   /* 1999-12-31 23:59:59 */
 	if (st.st_mtime == 0 && R_SUCCEEDED(archive_getmtime(real, &t)))
 	{
 		if (t > 100000000000ull) t /= 1000;   /* milliseconds on some systems */

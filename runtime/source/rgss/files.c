@@ -40,6 +40,18 @@ bool rgss_find_file(const char* name, const char* const* exts, char* out, size_t
 	char prefix[260] = "";
 	if (!strchr(rel, ':')) snprintf(prefix, sizeof(prefix), "%s/", rgss_game_root);
 
+	/* The game's own files. Looking only where the path's first folder exists there keeps this to one
+	 * cached check for nearly every picture and sound (SD card lookups are slow). */
+	const char* slash = strchr(rel, '/');
+	if (!strchr(rel, ':') && slash &&
+	    (size_t)snprintf(out, size, "%s/%.*s", rgss_save_dir(), (int)(slash - rel), rel) < size &&
+	    rgss_path_kind(out) == RGSS_PATH_DIR)
+	{
+		if ((size_t)snprintf(out, size, "%s/%s", rgss_save_dir(), rel) < size && is_file(out)) return true;
+		for (int i = 0; exts && exts[i]; i++)
+			if ((size_t)snprintf(out, size, "%s/%s%s", rgss_save_dir(), rel, exts[i]) < size && is_file(out)) return true;
+	}
+
 	if ((size_t)snprintf(out, size, "%s%s", prefix, rel) < size && is_file(out)) return true;
 	for (int i = 0; exts && exts[i]; i++)
 		if ((size_t)snprintf(out, size, "%s%s%s", prefix, rel, exts[i]) < size && is_file(out)) return true;

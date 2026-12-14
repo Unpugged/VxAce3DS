@@ -138,6 +138,28 @@ class String
   def encode!(*args); replace(encode(*args)); end unless method_defined?(:encode!)
 end
 
+# Marshal support for Time, in CRuby's 8-byte format (UTC, to the microsecond). Games keep times in
+# their saves, and saving fails without this.
+class Time
+  def _dump(_limit = -1)
+    t = getutc
+    y = t.year - 1900
+    raise ArgumentError, "year too big to marshal: #{t.year} UTC" if y < 0 || y > 0xffff
+    us = t.usec
+    [((y & 3) << 14) | ((t.month - 1) << 10) | (t.day << 5) | t.hour,
+     0x8000 | (utc? ? 0x4000 : 0) | (y >> 2),
+     us & 0xffff, (t.min << 10) | (t.sec << 4) | (us >> 16)].pack("v4")
+  end
+
+  def self._load(data)
+    a, b, c, d = data.unpack("v4")
+    return at(a | (b << 16), c | (d << 16)) if b < 0x8000   # Ruby 1.6 and older
+    t = gm((((b & 0x3fff) << 2) | (a >> 14)) + 1900, ((a >> 10) & 15) + 1, (a >> 5) & 31, a & 31,
+           d >> 10, (d >> 4) & 63, ((d & 15) << 16) | c)
+    b & 0x4000 != 0 ? t : t.getlocal
+  end
+end
+
 # Time#strftime: mruby-time doesn't provide it. Covers the common directives.
 class Time
   unless method_defined?(:strftime)

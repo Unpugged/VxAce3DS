@@ -268,8 +268,23 @@ static mrb_value tone_copy(mrb_state* mrb, mrb_value self) { return copy_data(mr
 
 /* ================================================================ init */
 
+/* Integer#[]: bit n of the number in two's complement (0 or 1). Missing from mruby. Games also reach it by
+ * accident, when a function returns 0 for "nothing" where its callers expect an array. */
+static mrb_value int_aref(mrb_state* mrb, mrb_value self)
+{
+	mrb_value nv = mrb_ensure_int_type(mrb, mrb_get_arg1(mrb));
+	mrb_int n = mrb_integer(nv);
+	if (n < 0) return mrb_fixnum_value(0);
+	if (!mrb_integer_p(self))   /* Bignum */
+		return mrb_funcall(mrb, mrb_funcall(mrb, self, ">>", 1, nv), "&", 1, mrb_fixnum_value(1));
+	mrb_int v = mrb_integer(self);
+	const mrb_int top = (mrb_int)sizeof(mrb_int) * 8 - 1;
+	return mrb_fixnum_value((v >> (n < top ? n : top)) & 1);
+}
+
 void rgss_init_types(mrb_state* mrb)
 {
+	mrb_define_method(mrb, mrb->integer_class, "[]", int_aref, MRB_ARGS_REQ(1));
 	rgss_error_class = mrb_define_class(mrb, "RGSSError", E_STANDARD_ERROR);
 
 	struct RClass* c = rgss_rect_class = mrb_define_class(mrb, "Rect", mrb->object_class);

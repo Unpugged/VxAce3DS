@@ -1054,6 +1054,51 @@ static mrb_value bm_radial_blur(mrb_state* mrb, mrb_value self)
 	return self;
 }
 
+/* The pixels as a string. order 0: as Windows keeps them in memory (BGRA, bottom row first), for scripts
+ * that read them through RtlMoveMemory. order 1: PNG rows (a zero filter byte, then RGBA, top row first). */
+static mrb_value bm_bytes(mrb_state* mrb, mrb_value self)
+{
+	mrb_int order;
+	mrb_get_args(mrb, "i", &order);
+	Bitmap* b = bitmap_get(mrb, self);
+	size_t row = (size_t)b->width * 4, head = order == 1 ? 1 : 0;
+	mrb_value s = mrb_str_new(mrb, NULL, (row + head) * b->height);
+	const uint8_t* px = bitmap_pixels(mrb, b);
+	uint8_t* o = (uint8_t*)RSTRING_PTR(s);
+	for (int y = 0; y < b->height; y++)
+	{
+		const uint8_t* p = px + row * (order == 1 ? y : b->height - 1 - y);
+		if (order == 1)
+		{
+			*o++ = 0;
+			memcpy(o, p, row);
+			o += row;
+			continue;
+		}
+		for (int x = 0; x < b->width; x++, p += 4, o += 4) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; o[3] = p[3]; }
+	}
+	return s;
+}
+
+/* Sets the pixels from a string in Windows' order (see bm_bytes). A short string sets the rows it covers. */
+static mrb_value bm_set_bytes(mrb_state* mrb, mrb_value self)
+{
+	mrb_value s;
+	mrb_get_args(mrb, "S", &s);
+	Bitmap* b = bitmap_get(mrb, self);
+	size_t row = (size_t)b->width * 4, rows = RSTRING_LEN(s) / row;
+	if (rows > (size_t)b->height) rows = b->height;
+	uint8_t* px = bitmap_pixels_w(mrb, b);
+	const uint8_t* p = (const uint8_t*)RSTRING_PTR(s);
+	for (size_t y = 0; y < rows; y++)
+	{
+		uint8_t* o = px + row * (b->height - 1 - y);
+		for (int x = 0; x < b->width; x++, p += 4, o += 4) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; o[3] = p[3]; }
+	}
+	bitmap_mark_dirty(b, 0, 0, b->width, b->height);
+	return self;
+}
+
 void rgss_init_bitmap(mrb_state* mrb)
 {
 	struct RClass* c = rgss_bitmap_class = mrb_define_class(mrb, "Bitmap", mrb->object_class);
@@ -1076,6 +1121,8 @@ void rgss_init_bitmap(mrb_state* mrb)
 	mrb_define_method(mrb, c, "hue_change", bm_hue_change, MRB_ARGS_REQ(1));
 	mrb_define_method(mrb, c, "blur", bm_blur, MRB_ARGS_NONE());
 	mrb_define_method(mrb, c, "radial_blur", bm_radial_blur, MRB_ARGS_REQ(2));
+	mrb_define_method(mrb, c, "__bytes", bm_bytes, MRB_ARGS_REQ(1));
+	mrb_define_method(mrb, c, "__set_bytes", bm_set_bytes, MRB_ARGS_REQ(1));
 	/* draw_text / text_size / font come with the font renderer (text.c). */
 }
 
