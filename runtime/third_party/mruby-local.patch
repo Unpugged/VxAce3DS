@@ -106,7 +106,7 @@ index 33c0b90..59cdd5e 100644
  /* ROM table entry: 3rd param is MRB_ARGS_*() optionally OR'd with MRB_MT_PRIVATE. */
  #define MRB_MT_ENTRY(fn, sym, flags) \
 diff --git a/include/mruby/internal.h b/include/mruby/internal.h
-index d61f580..29d8ac3 100644
+index d61f580..2004303 100644
 --- a/include/mruby/internal.h
 +++ b/include/mruby/internal.h
 @@ -38,6 +38,7 @@ void mrb_ci_svar_set(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, st
@@ -117,7 +117,15 @@ index d61f580..29d8ac3 100644
  struct RClass *mrb_vm_define_class(mrb_state*, mrb_value, mrb_value, mrb_sym);
  struct RClass *mrb_vm_define_module(mrb_state*, mrb_value, mrb_sym);
  mrb_value mrb_instance_new(mrb_state *mrb, mrb_value cv);
-@@ -632,6 +633,20 @@ void mrb_uni_case_unfold_range(uint32_t lo, uint32_t hi,
+@@ -87,6 +88,7 @@ mrb_value mrb_get_backtrace(mrb_state *mrb);
+ void mrb_exc_mesg_set(mrb_state *mrb, struct RException *exc, mrb_value mesg);
+ mrb_value mrb_exc_mesg_get(mrb_state *mrb, struct RException *exc);
+ mrb_value mrb_f_raise(mrb_state*, mrb_value);
++mrb_value mrb_errinfo(mrb_state*);   /* VxAce3DS: $! */
+ mrb_value mrb_make_exception(mrb_state *mrb, mrb_value exc, mrb_value mesg);
+ mrb_value mrb_exc_get_output(mrb_state *mrb, struct RObject *exc);
+ 
+@@ -632,6 +634,20 @@ void mrb_uni_case_unfold_range(uint32_t lo, uint32_t hi,
  
  /* attr accessor bodies (class.c); the VM compares function pointers against
     these to run attr calls without a full method-call frame */
@@ -138,7 +146,7 @@ index d61f580..29d8ac3 100644
  mrb_value mrb_attr_reader(mrb_state *mrb, mrb_value obj);
  mrb_value mrb_attr_writer(mrb_state *mrb, mrb_value obj);
  
-@@ -679,7 +694,7 @@ void mrb_free_shape(mrb_state*);
+@@ -679,7 +695,7 @@ void mrb_free_shape(mrb_state*);
   * set of IVs (assigned in the same order) share the same shape,
   * eliminating per-object key storage.
   *
@@ -147,7 +155,7 @@ index d61f580..29d8ac3 100644
   * RHash, etc. keep a traditional iv_tbl. Defined here (not variable.c) so
   * the VM can inline the shaped fast path of OP_GETIV/OP_SETIV.
   */
-@@ -694,55 +709,54 @@ typedef struct mrb_iv_shape {
+@@ -694,55 +710,54 @@ typedef struct mrb_iv_shape {
    struct mrb_iv_shape *sibling;   /* next child of same parent */
    mrb_sym edge;                   /* IV sym added from parent */
    uint16_t count;                 /* number of IV slots */
@@ -234,10 +242,20 @@ index d61f580..29d8ac3 100644
  #define MRB_CI_VISIBILITY(ci) MRB_FLAGS_GET((ci)->vis, 0, 2)
  #define MRB_CI_SET_VISIBILITY(ci, visi) MRB_FLAGS_SET((ci)->vis, 0, 2, visi)
 diff --git a/include/mruby/irep.h b/include/mruby/irep.h
-index ab0b125..43d10e7 100644
+index ab0b125..293e81f 100644
 --- a/include/mruby/irep.h
 +++ b/include/mruby/irep.h
-@@ -77,11 +77,20 @@ struct mrb_irep {
+@@ -42,6 +42,9 @@ typedef struct mrb_irep_pool {
+ enum mrb_catch_type {
+   MRB_CATCH_RESCUE = 0,
+   MRB_CATCH_ENSURE = 1,
++  /* VxAce3DS: not a handler. From begin to end the code of a rescue or ensure clause runs, and the OP_EXCEPT at
++   * target says which register holds its exception. mrb_errinfo() finds $! with it. */
++  MRB_CATCH_HANDLING = 2,
+ };
+ 
+ struct mrb_irep_catch_handler {
+@@ -77,11 +80,20 @@ struct mrb_irep {
    uint16_t plen, slen;
    uint16_t rlen;
    uint16_t refcnt;
@@ -320,6 +338,44 @@ index fdce1c2..b75d761 100644
  # endif
  #else /* if DIG_SIZE == 16 */
    // if mp_limb is int16_t
+diff --git a/mrbgems/mruby-class-ext/src/class.c b/mrbgems/mruby-class-ext/src/class.c
+index 13c9653..6488a17 100644
+--- a/mrbgems/mruby-class-ext/src/class.c
++++ b/mrbgems/mruby-class-ext/src/class.c
+@@ -213,8 +213,8 @@ is_ancestor(struct RClass *klass, struct RClass *super)
+ static mrb_value
+ mod_compare_hierarchy(mrb_state *mrb, mrb_value self, mrb_value other)
+ {
+-  if ((!mrb_class_p(self) && !mrb_module_p(self) && !mrb_iclass_p(self)) ||
+-      (!mrb_class_p(other) && !mrb_module_p(other) && !mrb_iclass_p(other))) {
++  if ((!mrb_class_p(self) && !mrb_module_p(self) && !mrb_iclass_p(self) && !mrb_sclass_p(self)) ||
++      (!mrb_class_p(other) && !mrb_module_p(other) && !mrb_iclass_p(other) && !mrb_sclass_p(other))) {
+     mrb_raise(mrb, E_TYPE_ERROR, "compared with non class/module");
+   }
+ 
+diff --git a/mrbgems/mruby-compiler/include/mrc_irep.h b/mrbgems/mruby-compiler/include/mrc_irep.h
+index 16438c8..301cf5f 100644
+--- a/mrbgems/mruby-compiler/include/mrc_irep.h
++++ b/mrbgems/mruby-compiler/include/mrc_irep.h
+@@ -32,6 +32,7 @@ typedef struct mrc_pool_value {
+ enum mrc_catch_type {
+   MRC_CATCH_RESCUE = 0,
+   MRC_CATCH_ENSURE = 1,
++  MRC_CATCH_HANDLING = 2,   /* VxAce3DS: not a handler; see MRB_CATCH_HANDLING in mruby/irep.h */
+ };
+ 
+ struct mrc_irep_catch_handler {
+diff --git a/mrbgems/mruby-compiler/include/mrc_presym.inc b/mrbgems/mruby-compiler/include/mrc_presym.inc
+index ff95dde..edbb8eb 100644
+--- a/mrbgems/mruby-compiler/include/mrc_presym.inc
++++ b/mrbgems/mruby-compiler/include/mrc_presym.inc
+@@ -51,3 +51,6 @@ MRC_SYM_1(__pre_match,  49)
+ MRC_SYM_1(__post_match, 50)
+ MRC_SYM_1(__last_group, 51)
+ MRC_SYM_1(__group,      52)
++MRC_SYM_1(__errinfo,     53)
++MRC_SYM_1(__errinfo_at,  54)
++MRC_SYM_2(defined_call_q,   __defined_call?,   55)
 diff --git a/mrbgems/mruby-compiler/src/cdump.c b/mrbgems/mruby-compiler/src/cdump.c
 index 61b0cd8..b454602 100644
 --- a/mrbgems/mruby-compiler/src/cdump.c
@@ -337,7 +393,7 @@ index 61b0cd8..b454602 100644
      fprintf(fp, "  %s_pool_%d,", name, n);
    }
 diff --git a/mrbgems/mruby-compiler/src/codegen.c b/mrbgems/mruby-compiler/src/codegen.c
-index 14e0ebd..aac064e 100644
+index 14e0ebd..b3a3159 100644
 --- a/mrbgems/mruby-compiler/src/codegen.c
 +++ b/mrbgems/mruby-compiler/src/codegen.c
 @@ -618,10 +618,14 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
@@ -356,6 +412,138 @@ index 14e0ebd..aac064e 100644
      return TRUE;
    return FALSE;
  }
+@@ -3974,7 +3978,7 @@ gen_begin(mrc_codegen_scope *s, mrc_node *tree, int val)
+ }
+ 
+ static void
+-gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint32_t *extend, int val)
++gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint32_t *extend, uint32_t *handled, int val)
+ {
+   CAST3(rescue, tree, rescue);
+   if (nint((mrc_node *)rescue) != PM_RESCUE_NODE) {
+@@ -4016,20 +4020,25 @@ gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint3
+   *pos1 = genjmp_0(s, OP_JMP);
+   dispatch_linked(s, pos2);
+ 
+-  pop();
++  /* VxAce3DS: the body works above the exception's register, which keeps the exception for $! */
+   /* exc_var: `=> e` */
+   if (rescue->reference) {
+     gen_assignment(s, rescue->reference, NULL, *exc, NOVAL);
+   }
+   /* handle body */
+   codegen(s, (mrc_node *)rescue->statements, val);
+-  if (val) pop();
++  *handled = s->pc;
++  if (val) {
++    pop();
++    gen_move(s, *exc, cursp(), 1);
++  }
++  pop();
+   tmp = genjmp(s, OP_JMP, *extend);
+   *extend = tmp;
+   push();
+   /* rest of rescue(s) */
+   if (rescue->subsequent) {
+-    gen_rescue(s, (mrc_node *)rescue->subsequent, pos1, exc, extend, val);
++    gen_rescue(s, (mrc_node *)rescue->subsequent, pos1, exc, extend, handled, val);
+   }
+ }
+ 
+@@ -4046,6 +4055,7 @@ gen_ensure(mrc_codegen_scope *s, mrc_node *tree, uint32_t catch_entry, uint32_t
+   genop_1(s, OP_EXCEPT, idx);
+   push();
+   codegen(s, (mrc_node *)ensure->statements, NOVAL);
++  catch_handler_set(s, catch_handler_new(s), MRC_CATCH_HANDLING, ensure_target, s->pc, ensure_target);
+   pop();
+   genop_1(s, OP_RAISEIF, idx);
+   pop();
+@@ -4181,6 +4191,16 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+     case PM_GLOBAL_VARIABLE_READ_NODE:
+     {
+       CAST(global_variable_read);
++      const pm_constant_t *gname = pm_constant_pool_id_to_constant(&s->c->p->constant_pool, cast->name);
++      if (gname->length == 2 && (gname->start[1] == '!' || gname->start[1] == '@')) {
++        /* VxAce3DS: $! and $@ depend on which rescue clause is running, so they're asked for */
++        genop_1(s, OP_LOADSELF, cursp());
++        push(); push();
++        pop_n(2);
++        genop_2(s, OP_SSEND0, cursp(), new_sym(s, gname->start[1] == '!' ? MRC_SYM_1(__errinfo) : MRC_SYM_1(__errinfo_at)));
++        if (val) push();
++        break;
++      }
+       int sym = new_sym(s, cast->name);
+       genop_2(s, OP_GETGV, cursp(), sym);
+       if (val) push();
+@@ -6068,7 +6088,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+         genop_1(s, OP_EXCEPT, exc);
+         push();
+         /* rescue */
+-        gen_rescue(s, (mrc_node *)cast->rescue_clause, &pos1, &exc, &exend, val);
++        uint32_t handled = s->pc;
++        gen_rescue(s, (mrc_node *)cast->rescue_clause, &pos1, &exc, &exend, &handled, val);
++        catch_handler_set(s, catch_handler_new(s), MRC_CATCH_HANDLING, end + 3, handled, end + 3);
+         if (pos1 != JMPLINK_START) {
+           dispatch(s, pos1);
+           genop_1(s, OP_RAISEIF, exc);
+@@ -6134,9 +6156,13 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+       genop_1(s, OP_RAISEIF, exc);
+       /* StandardError - execute rescue expression */
+       dispatch(s, rescue_jmp);
+-      pop();
+       codegen(s, cast->rescue_expression, val);
+-      if (val) pop();
++      catch_handler_set(s, catch_handler_new(s), MRC_CATCH_HANDLING, end_pos + 3, s->pc, end_pos + 3);
++      if (val) {
++        pop();
++        gen_move(s, exc, cursp(), 1);
++      }
++      pop();
+ 
+       dispatch(s, noexc);
+       if (val) push();
+@@ -6343,6 +6369,41 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+         }
+         break;
+       default:
++        if (nint(cast->value) != PM_NUMBERED_REFERENCE_READ_NODE) type = "expression";   /* VxAce3DS: a && b, (x), ... */
++        break;
++      }
++      /* VxAce3DS: with a receiver (defined? Graphics.play_movie) or a longer path (A::B::C, ::A), the
++         operand is evaluated, and anything it raises means "no" */
++      mrc_node *recv = NULL;
++      if (!type && !helper && nint(cast->value) == PM_CALL_NODE) recv = (mrc_node *)((pm_call_node_t *)cast->value)->receiver;
++      else if (!type && !helper && nint(cast->value) == PM_CONSTANT_PATH_NODE) recv = (mrc_node *)cast->value;
++      if (val && recv) {
++        struct loopinfo *lp = loop_push(s, LOOP_BEGIN);
++        lp->pc0 = new_label(s);
++        int catch_entry = catch_handler_new(s), begin = s->pc, dst = cursp();
++        if (nint(cast->value) == PM_CALL_NODE) {
++          genop_1(s, OP_LOADSELF, cursp());
++          push();
++          codegen(s, recv, VAL);
++          genop_2(s, OP_LOADSYM, cursp(), new_sym(s, ((pm_call_node_t *)cast->value)->name));
++          push(); push();         /* the symbol and the block slot */
++          pop_n(4);
++          genop_3(s, OP_SSEND, cursp(), new_sym(s, MRC_SYM_2(defined_call_q)), 2);
++        }
++        else {
++          codegen(s, recv, VAL);
++          pop();
++          genop_2(s, OP_STRING, dst, new_lit_cstr(s, "constant"));
++        }
++        int end = s->pc;
++        int noexc = genjmp_0(s, OP_JMP);
++        lp->type = LOOP_RESCUE;
++        catch_handler_set(s, catch_entry, MRC_CATCH_RESCUE, begin, end, s->pc);
++        genop_1(s, OP_EXCEPT, dst);
++        genop_1(s, OP_LOADNIL, dst);
++        dispatch(s, noexc);
++        loop_pop(s, NOVAL);
++        push();
+         break;
+       }
+       if (val) {
 diff --git a/mrbgems/mruby-compiler/src/mruby_compat.c b/mrbgems/mruby-compiler/src/mruby_compat.c
 index 24746a4..b0b6946 100644
 --- a/mrbgems/mruby-compiler/src/mruby_compat.c
@@ -1044,6 +1232,19 @@ index 9d87cee..549e8c9 100644
 +  }
 +  eval_cache_mrb = NULL;
  }
+diff --git a/mrbgems/mruby-objectspace/src/mruby_objectspace.c b/mrbgems/mruby-objectspace/src/mruby_objectspace.c
+index eeb23cc..fcaf666 100644
+--- a/mrbgems/mruby-objectspace/src/mruby_objectspace.c
++++ b/mrbgems/mruby-objectspace/src/mruby_objectspace.c
+@@ -131,7 +131,7 @@ os_each_object_cb(mrb_state *mrb, struct RBasic *obj, void *ud)
+   /* filter internal objects */
+   switch (obj->tt) {
+   case MRB_TT_FREE: case MRB_TT_ENV:
+-  case MRB_TT_BREAK: case MRB_TT_ICLASS:
++  case MRB_TT_BREAK: case MRB_TT_ICLASS: case MRB_TT_SCLASS:
+     return MRB_EACH_OBJ_OK;
+   default:
+     break;
 diff --git a/mrbgems/mruby-pack/src/pack.c b/mrbgems/mruby-pack/src/pack.c
 index 3befe42..4c9f1a0 100644
 --- a/mrbgems/mruby-pack/src/pack.c
@@ -1147,6 +1348,125 @@ index 3befe42..4c9f1a0 100644
        }
  #ifndef MRB_NO_FLOAT
        else if (type == PACK_TYPE_FLOAT) {
+diff --git a/mrbgems/mruby-random/src/random.c b/mrbgems/mruby-random/src/random.c
+index dbb91fb..4eee8bd 100644
+--- a/mrbgems/mruby-random/src/random.c
++++ b/mrbgems/mruby-random/src/random.c
+@@ -123,6 +123,7 @@ random_rand(mrb_state *mrb, rand_state *t, mrb_int max)
+     max = 100;
+ #endif
+   }
++  if (max < 0) max = -max;   /* VxAce3DS: rand(-5) is rand(5), as in CRuby */
+   return mrb_int_value(mrb, rand_uint32(t) % max);
+ }
+ 
+diff --git a/mrbgems/mruby-regexp/src/re_compile.c b/mrbgems/mruby-regexp/src/re_compile.c
+index 709a532..b821dab 100644
+--- a/mrbgems/mruby-regexp/src/re_compile.c
++++ b/mrbgems/mruby-regexp/src/re_compile.c
+@@ -4833,6 +4833,61 @@ resolve_calls(re_compiler *c)
+   measure_deferred_lookbehinds(c);
+ }
+ 
++/* VxAce3DS: character properties (\p{Hiragana}, \P{Han}, \p{^Alpha}), rewritten as ranges or POSIX
++   classes before the pattern is parsed. Returns the pattern itself when there are none or one is
++   unknown, which then raises as before. */
++static mrb_value
++expand_properties(mrb_state *mrb, const char *s, mrb_int len)
++{
++  static const struct { const char *name, *set; } props[] = {
++    {"hiragana", "\\u3041-\\u309f"}, {"katakana", "\\u30a1-\\u30ff\\u31f0-\\u31ff\\uff66-\\uff9f"},
++    {"han", "\\u3005\\u3007\\u3021-\\u3029\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff"},
++    {"hangul", "\\u1100-\\u11ff\\u3130-\\u318f\\uac00-\\ud7a3"},
++    {"latin", "A-Za-z\\u00aa\\u00ba\\u00c0-\\u00d6\\u00d8-\\u00f6\\u00f8-\\u02b8\\uff21-\\uff3a\\uff41-\\uff5a"},
++    {"cyrillic", "\\u0400-\\u052f"}, {"greek", "\\u0370-\\u03ff"},
++    {"alpha", "[:alpha:]"}, {"l", "[:alpha:]"}, {"letter", "[:alpha:]"}, {"digit", "[:digit:]"}, {"nd", "[:digit:]"},
++    {"n", "[:digit:]"}, {"alnum", "[:alnum:]"}, {"upper", "[:upper:]"}, {"lu", "[:upper:]"}, {"lower", "[:lower:]"},
++    {"ll", "[:lower:]"}, {"space", "[:space:]"}, {"punct", "[:punct:]"}, {"p", "[:punct:]"}, {"blank", "[:blank:]"},
++    {"cntrl", "[:cntrl:]"}, {"graph", "[:graph:]"}, {"print", "[:print:]"}, {"xdigit", "[:xdigit:]"}, {"word", "\\w"},
++    {"ascii", "\\x00-\\x7f"}, {"any", "\\u0000-\\u{10ffff}"},
++  };
++  mrb_value out = mrb_str_new(mrb, NULL, 0);
++  int depth = 0;
++  for (mrb_int i = 0; i < len; ) {
++    if (s[i] == '\\' && i + 1 < len) {
++      const char *close;
++      if ((s[i+1] == 'p' || s[i+1] == 'P') && i + 2 < len && s[i+2] == '{' &&
++          (close = (const char*)memchr(s + i, '}', (size_t)(len - i))) != NULL) {
++        char name[16];
++        size_t n = 0;
++        mrb_bool neg = s[i+1] == 'P';
++        const char *q = s + i + 3;
++        if (*q == '^') { neg = !neg; q++; }
++        for (; q < close && n < sizeof(name) - 1; q++)
++          if (*q != '_' && *q != ' ') name[n++] = (*q >= 'A' && *q <= 'Z') ? (char)(*q + 32) : *q;
++        name[n] = '\0';
++        const char *set = NULL;
++        for (size_t k = 0; k < sizeof(props) / sizeof(props[0]); k++)
++          if (strcmp(props[k].name, name) == 0) set = props[k].set;
++        if (!set) return mrb_nil_value();
++        if (depth == 0 || neg) mrb_str_cat_cstr(mrb, out, neg ? "[^" : "[");
++        mrb_str_cat_cstr(mrb, out, set);
++        if (depth == 0 || neg) mrb_str_cat_lit(mrb, out, "]");
++        i = (mrb_int)(close - s) + 1;
++        continue;
++      }
++      mrb_str_cat(mrb, out, s + i, 2);
++      i += 2;
++      continue;
++    }
++    if (s[i] == '[') depth++;
++    else if (s[i] == ']' && depth > 0) depth--;
++    mrb_str_cat(mrb, out, s + i, 1);
++    i++;
++  }
++  return out;
++}
++
+ void
+ mrb_re_compile(mrb_state *mrb, mrb_regexp_pattern *pat,
+                const char *pattern, mrb_int len, uint32_t flags,
+@@ -4851,6 +4906,17 @@ mrb_re_compile(mrb_state *mrb, mrb_regexp_pattern *pat,
+   c.levels = c.levels_inline;
+   c.level_capa = RE_LEVELS_INLINE;
+ 
++  for (mrb_int i = 0; i + 2 < len; i++) {
++    if (pattern[i] == '\\' && (pattern[i+1] == 'p' || pattern[i+1] == 'P') && pattern[i+2] == '{') {
++      mrb_value expanded = expand_properties(mrb, pattern, len);
++      if (mrb_string_p(expanded)) {
++        pattern = RSTRING_PTR(expanded);
++        len = RSTRING_LEN(expanded);
++      }
++      break;
++    }
++  }
++
+   /* Both things the pre-pass removes, a (?#...) group and a `#` comment,
+      are spelled with a '#', so a pattern without one is parsed as written.
+      A '#' that is escaped or a class member is a false positive here, which
+diff --git a/mrbgems/mruby-sprintf/src/sprintf.c b/mrbgems/mruby-sprintf/src/sprintf.c
+index d0cf271..9b9fbd1 100644
+--- a/mrbgems/mruby-sprintf/src/sprintf.c
++++ b/mrbgems/mruby-sprintf/src/sprintf.c
+@@ -624,14 +624,15 @@ retry:
+ 
+           /* Handle precision and width formatting */
+           if (flags&(FPREC|FWIDTH)) {
+-            slen = RSTRING_LEN(str);
++            /* VxAce3DS: width and precision count characters, as in CRuby */
++            slen = mrb_integer(mrb_funcall(mrb, str, "size", 0));
+             if (slen < 0) {
+               mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid mbstring sequence");
+             }
+             if ((flags&FPREC) && (prec < slen)) {
+-              char *p = RSTRING_PTR(str) + prec;
++              str = mrb_str_substr(mrb, str, 0, prec);
+               slen = prec;
+-              len = (mrb_int)(p - RSTRING_PTR(str));
++              len = RSTRING_LEN(str);
+             }
+             /* Apply width formatting with padding */
+             if ((flags&FWIDTH) && (width > slen)) {
 diff --git a/src/array.c b/src/array.c
 index cd5f9c3..52ae58f 100644
 --- a/src/array.c
@@ -1504,23 +1824,72 @@ index 99b12e2..98df938 100644
    MRB_MT_ENTRY(mrb_hash_has_value,        MRB_SYM_Q(value),         MRB_ARGS_REQ(1)),                                    /* 15.2.13.4.27 */
    MRB_MT_ENTRY(mrb_hash_values,           MRB_SYM(values),          MRB_ARGS_NONE()),                                    /* 15.2.13.4.28 */
 diff --git a/src/kernel.c b/src/kernel.c
-index cadd3a3..8ef4404 100644
+index cadd3a3..7a17193 100644
 --- a/src/kernel.c
 +++ b/src/kernel.c
-@@ -549,7 +549,11 @@ mrb_f_raise(mrb_state *mrb, mrb_value self)
+@@ -540,6 +540,19 @@ mrb_false(mrb_state *mrb, mrb_value self)
+  *     raise "Failed to create socket"
+  *     raise ArgumentError, "No parameters", caller
+  */
++static mrb_value
++mrb_f_errinfo(mrb_state *mrb, mrb_value self)   /* VxAce3DS: $!, which the compiler turns into this call */
++{
++  return mrb_errinfo(mrb);
++}
++
++static mrb_value
++mrb_f_errinfo_at(mrb_state *mrb, mrb_value self)   /* $@ */
++{
++  mrb_value exc = mrb_errinfo(mrb);
++  return mrb_nil_p(exc) ? exc : mrb_funcall_argv(mrb, exc, MRB_SYM(backtrace), 0, NULL);
++}
++
+ mrb_value
+ mrb_f_raise(mrb_state *mrb, mrb_value self)
+ {
+@@ -549,7 +562,11 @@ mrb_f_raise(mrb_state *mrb, mrb_value self)
    mrb->c->ci->mid = 0;
    switch (argc) {
    case 0:
 -    mrb_raise(mrb, E_RUNTIME_ERROR, "");
 +    /* VxAce3DS: like CRuby, a bare `raise` re-raises the exception being handled ($!, set by
 +     * OP_EXCEPT), so rescue-log-reraise handlers don't replace the real error with a blank one. */
-+    exc = mrb_gv_get(mrb, mrb_intern_lit(mrb, "$!"));
++    exc = mrb_errinfo(mrb);
 +    if (mrb_obj_is_kind_of(mrb, exc, E_EXCEPTION)) mrb_exc_raise(mrb, exc);
 +    mrb_raise(mrb, E_RUNTIME_ERROR, "unhandled exception");
      break;
    case 1:
      if (mrb_string_p(exc)) {
-@@ -826,7 +830,7 @@ static const mrb_mt_entry kernel_rom_entries[] = {
+@@ -756,10 +773,19 @@ mrb_f_defined_gvar(mrb_state *mrb, mrb_value self)
+ {
+   mrb_sym sym;
+   mrb_get_args(mrb, "n", &sym);
+-  if (mrb_gv_defined(mrb, sym)) return mrb_str_new_lit(mrb, "global-variable");
++  if (mrb_gv_defined(mrb, sym) || sym == mrb_intern_lit(mrb, "$!")) return mrb_str_new_lit(mrb, "global-variable");
+   return mrb_nil_value();
+ }
+ 
++static mrb_value
++mrb_f_defined_call(mrb_state *mrb, mrb_value self)   /* VxAce3DS: defined?(obj.name) */
++{
++  mrb_value obj;
++  mrb_sym sym;
++  mrb_get_args(mrb, "on", &obj, &sym);
++  return mrb_respond_to(mrb, obj, sym) ? mrb_str_new_lit(mrb, "method") : mrb_nil_value();
++}
++
+ static mrb_value
+ mrb_f_defined_cvar(mrb_state *mrb, mrb_value self)
+ {
+@@ -815,6 +841,7 @@ static const mrb_mt_entry kernel_rom_entries[] = {
+   MRB_MT_ENTRY(mrb_f_defined_ivar,   MRB_SYM_Q(__defined_ivar),   MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
+   MRB_MT_ENTRY(mrb_f_defined_const,  MRB_SYM_Q(__defined_const),  MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
+   MRB_MT_ENTRY(mrb_f_defined_yield,  MRB_SYM_Q(__defined_yield),  MRB_ARGS_NONE() | MRB_MT_PRIVATE),
++  MRB_MT_ENTRY(mrb_f_defined_call,   MRB_SYM_Q(__defined_call),   MRB_ARGS_REQ(2) | MRB_MT_PRIVATE),
+   MRB_MT_ENTRY(mrb_f_defined_gvar,   MRB_SYM_Q(__defined_gvar),   MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
+   MRB_MT_ENTRY(mrb_f_defined_cvar,   MRB_SYM_Q(__defined_cvar),   MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
+   MRB_MT_ENTRY(mrb_f_defined_super,  MRB_SYM_Q(__defined_super),  MRB_ARGS_NONE() | MRB_MT_PRIVATE),
+@@ -826,7 +853,7 @@ static const mrb_mt_entry kernel_rom_entries[] = {
    MRB_MT_ENTRY(mrb_obj_clone,                    MRB_SYM(clone),                     MRB_ARGS_NONE()),  /* 15.3.1.3.8  */
    MRB_MT_ENTRY(mrb_obj_dup,                      MRB_SYM(dup),                       MRB_ARGS_NONE()),  /* 15.3.1.3.9  */
    MRB_MT_ENTRY(mrb_obj_equal_m,                  MRB_SYM_Q(eql),          MRB_ARGS_REQ(1)),  /* 15.3.1.3.10 */
@@ -1529,15 +1898,18 @@ index cadd3a3..8ef4404 100644
    MRB_MT_ENTRY(mrb_obj_frozen,                   MRB_SYM_Q(frozen),                  MRB_ARGS_NONE()),
    MRB_MT_ENTRY(mrb_obj_extend,                   MRB_SYM(extend),          MRB_ARGS_ANY()),  /* 15.3.1.3.13 */
    MRB_MT_ENTRY(mrb_obj_hash,                     MRB_SYM(hash),                      MRB_ARGS_NONE()),  /* 15.3.1.3.15 */
-@@ -836,7 +840,7 @@ static const mrb_mt_entry kernel_rom_entries[] = {
+@@ -836,8 +863,10 @@ static const mrb_mt_entry kernel_rom_entries[] = {
    MRB_MT_ENTRY(mrb_obj_is_kind_of_m,             MRB_SYM_Q(is_a),         MRB_ARGS_REQ(1)),  /* 15.3.1.3.24 */
    MRB_MT_ENTRY(mrb_f_block_given_p_m,    MRB_SYM_Q(iterator),                               MRB_ARGS_NONE() | MRB_MT_PRIVATE),  /* 15.3.1.3.25 */
    MRB_MT_ENTRY(mrb_obj_is_kind_of_m,             MRB_SYM_Q(kind_of),      MRB_ARGS_REQ(1)),  /* 15.3.1.3.26 */
 -  MRB_MT_ENTRY(mrb_false,                        MRB_SYM_Q(nil),                     MRB_ARGS_NONE()),  /* 15.3.1.3.32 */
 +  MRB_MT_ENTRY(mrb_false,                        MRB_SYM_Q(nil),                     MRB_ARGS_NONE()|MRB_MT_LEAF),  /* 15.3.1.3.32 */
    MRB_MT_ENTRY(mrb_obj_id_m,                     MRB_SYM(object_id),                 MRB_ARGS_NONE()),  /* 15.3.1.3.33 */
++  MRB_MT_ENTRY(mrb_f_errinfo,            MRB_SYM(__errinfo),                   MRB_ARGS_NONE() | MRB_MT_PRIVATE),
++  MRB_MT_ENTRY(mrb_f_errinfo_at,         MRB_SYM(__errinfo_at),                MRB_ARGS_NONE() | MRB_MT_PRIVATE),
    MRB_MT_ENTRY(mrb_f_raise,              MRB_SYM(raise),                       MRB_ARGS_OPT(2) | MRB_MT_PRIVATE),  /* 15.3.1.3.40 */
    MRB_MT_ENTRY(mrb_obj_remove_instance_variable, MRB_SYM(remove_instance_variable), MRB_ARGS_REQ(1)),  /* 15.3.1.3.41 */
+   MRB_MT_ENTRY(obj_respond_to,                   MRB_SYM_Q(respond_to), MRB_ARGS_ARG(1,1)),  /* 15.3.1.3.43 */
 diff --git a/src/load.c b/src/load.c
 index de21a57..9bc36d0 100644
 --- a/src/load.c
@@ -2367,7 +2739,7 @@ index 84ddc88..06ee49d 100644
  
  static int
 diff --git a/src/vm.c b/src/vm.c
-index c1faed2..144a7a3 100644
+index c1faed2..3d309f3 100644
 --- a/src/vm.c
 +++ b/src/vm.c
 @@ -21,6 +21,22 @@
@@ -2401,7 +2773,46 @@ index c1faed2..144a7a3 100644
    ci->blk = blk;
    ci->stack = ci[-1].stack + push_stacks;
    ci->n = argc & 0xf;
-@@ -2254,6 +2271,8 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
+@@ -2128,6 +2145,38 @@ catch_handler_find(const mrb_irep *irep, const mrb_code *pc, uint32_t filter)
+   return NULL;
+ }
+ 
++/* VxAce3DS: $!, the exception that the innermost running rescue or ensure clause is handling, or nil. The
++   compiler marks the clauses in the handler table (MRB_CATCH_HANDLING), and each keeps its exception in the
++   register that its OP_EXCEPT names. */
++mrb_value
++mrb_errinfo(mrb_state *mrb)
++{
++  for (struct mrb_context *c = mrb->c; c; c = c->prev) {
++    for (mrb_callinfo *ci = c->ci; ; ci--) {
++      const mrb_irep *irep;
++      if (ci->proc && !MRB_PROC_CFUNC_P(ci->proc) && (irep = ci->proc->body.irep) != NULL && irep->clen > 0 && ci->pc) {
++        const struct mrb_irep_catch_handler *e = mrb_irep_catch_handler_table(irep);
++        uint32_t pc = (uint32_t)(ci->pc - irep->iseq), best = 0;
++        mrb_value found = mrb_nil_value();
++        for (int i = 0; i < irep->clen; i++, e++) {
++          uint32_t begin = mrb_irep_catch_handler_unpack(e->begin);
++          if (e->type != MRB_CATCH_HANDLING || pc <= begin || pc > mrb_irep_catch_handler_unpack(e->end) || begin < best) continue;
++          const mrb_code *op = irep->iseq + mrb_irep_catch_handler_unpack(e->target);
++          int reg = -1;
++          if (op[0] == OP_EXCEPT) reg = op[1];
++          else if (op[0] == OP_EXT1 && op[1] == OP_EXCEPT) reg = PEEK_S(op + 2);
++          if (reg < 0 || mrb_type(ci->stack[reg]) != MRB_TT_EXCEPTION) continue;
++          best = begin;
++          found = ci->stack[reg];
++        }
++        if (!mrb_nil_p(found)) return found;
++      }
++      if (ci == c->cibase) break;
++    }
++  }
++  return mrb_nil_value();
++}
++
+ #define RAISE_EXC(mrb, exc) do { \
+   mrb_value exc_value = (exc); \
+   mrb_exc_set(mrb, exc_value); \
+@@ -2254,6 +2303,8 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
  
  #ifdef MRB_USE_VM_SWITCH_DISPATCH
  
@@ -2410,7 +2821,7 @@ index c1faed2..144a7a3 100644
  #define INIT_DISPATCH for (;;) { CALL_CODE_HOOKS(); switch (insn) {
  #define CASE(insn,ops) case insn: DECODE_OPERANDS(ops); L_ ## insn ## _BODY:
  #define NEXT goto L_END_DISPATCH
-@@ -2262,10 +2281,20 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
+@@ -2262,10 +2313,20 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
  
  #else
  
@@ -2433,7 +2844,32 @@ index c1faed2..144a7a3 100644
  #define END_DISPATCH RETURN_IF_TASK_STOPPED(mrb)
  
  #endif
-@@ -3046,6 +3075,80 @@ vm_call_proc(mrb_state *mrb, const struct RProc *p, mrb_int nargs,
+@@ -2416,6 +2477,24 @@ check_target_class(mrb_state *mrb)
+   if (!target) {
+     mrb_raise(mrb, E_TYPE_ERROR, "no class/module to add method");
+   }
++  if (target->tt == MRB_TT_ICLASS) return target->c;   /* RpgPug: a method of an included module */
++  if (target->tt == MRB_TT_SCLASS) {
++    /* RpgPug: in `def self.x`, Ruby's def, alias and undef work on the class
++       the method is written in, not on its singleton class. */
++    const struct RProc *p = mrb->c->ci->proc;
++    while (p && !MRB_PROC_SCOPE_P(p)) p = p->upper;
++    if (p && MRB_PROC_STRICT_P(p) && MRB_PROC_TARGET_CLASS(p) == target) {
++      const struct RProc *u = p->upper;
++      struct RClass *c = u ? MRB_PROC_TARGET_CLASS(u) : mrb->object_class;
++      if (c != target) {
++        mrb_value obj = mrb_obj_iv_get(mrb, (struct RObject*)target, MRB_SYM(__attached__));
++        if (u && !MRB_PROC_SCOPE_P(u) && (mrb_class_p(obj) || mrb_module_p(obj))) {
++          c = mrb_class_ptr(obj);       /* written in a block given to class_eval */
++        }
++        if (c) target = c;
++      }
++    }
++  }
+   return target;
+ }
+ 
+@@ -3046,6 +3125,80 @@ vm_call_proc(mrb_state *mrb, const struct RProc *p, mrb_int nargs,
  #define VM_SET_FLOAT_VALUE(r,f) SET_FLOAT_VALUE(mrb,r,f)
  #endif
  
@@ -2514,7 +2950,7 @@ index c1faed2..144a7a3 100644
  /**
   * @brief Executes a sequence of mruby bytecode instructions.
   *
-@@ -3087,6 +3190,10 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
+@@ -3087,6 +3240,10 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
    uint16_t c;
    mrb_sym mid;
    const struct mrb_irep_catch_handler *ch;
@@ -2525,7 +2961,7 @@ index c1faed2..144a7a3 100644
  
  #ifndef MRB_USE_VM_SWITCH_DISPATCH
    static const void * const optable[] = {
-@@ -3094,6 +3201,15 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
+@@ -3094,6 +3251,15 @@ mrb_vm_exec(mrb_state *mrb, const struct RProc *begin_proc, const mrb_code *iseq
  #include <mruby/ops.h>
  #undef OPCODE
    };
@@ -2541,7 +2977,7 @@ index c1faed2..144a7a3 100644
  #endif
  
    mrb->exc = NULL;
-@@ -3106,6 +3222,9 @@ RETRY_TRY_BLOCK:
+@@ -3106,6 +3272,9 @@ RETRY_TRY_BLOCK:
  
    MRB_TRY(&c_jmp) {
  
@@ -2551,7 +2987,7 @@ index c1faed2..144a7a3 100644
    if (mrb_unlikely(mrb->exc)) {
      mrb_gc_arena_restore(mrb, ai);
      if (mrb->exc->tt == MRB_TT_BREAK)
-@@ -3241,6 +3360,13 @@ RETRY_TRY_BLOCK:
+@@ -3241,6 +3410,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_GETGV, BB) {
@@ -2565,7 +3001,7 @@ index c1faed2..144a7a3 100644
        mrb_value val = mrb_gv_get(mrb, irep->syms[b]);
        ci = mrb->c->ci;
        regs[a] = val;
-@@ -3270,7 +3396,7 @@ RETRY_TRY_BLOCK:
+@@ -3270,7 +3446,7 @@ RETRY_TRY_BLOCK:
        mrb_value recv = regs[0];
        /* shaped fast path: self is almost always a plain object here, and the
           lookup neither allocates nor raises, so ci stays valid */
@@ -2574,7 +3010,7 @@ index c1faed2..144a7a3 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3295,7 +3421,7 @@ RETRY_TRY_BLOCK:
+@@ -3295,7 +3471,7 @@ RETRY_TRY_BLOCK:
        /* shaped fast path: only overwrite an already-present slot on an
           unfrozen object; shape transitions, frozen errors and non-objects
           take the full path */
@@ -2583,7 +3019,7 @@ index c1faed2..144a7a3 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv && !mrb_frozen_p(o)) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3418,11 +3544,13 @@ RETRY_TRY_BLOCK:
+@@ -3418,11 +3594,13 @@ RETRY_TRY_BLOCK:
  
      CASE(OP_JMP, S) {
        ci->pc += (int16_t)a;
@@ -2597,7 +3033,7 @@ index c1faed2..144a7a3 100644
          JUMP;
        }
        NEXT;
-@@ -3430,6 +3558,7 @@ RETRY_TRY_BLOCK:
+@@ -3430,6 +3608,7 @@ RETRY_TRY_BLOCK:
      CASE(OP_JMPNOT, BS) {
        if (!mrb_test(regs[a])) {
          ci->pc += (int16_t)b;
@@ -2605,16 +3041,7 @@ index c1faed2..144a7a3 100644
          JUMP;
        }
        NEXT;
-@@ -3478,6 +3607,8 @@ RETRY_TRY_BLOCK:
-         case MRB_TT_BREAK:
-         case MRB_TT_EXCEPTION:
-           exc = mrb_obj_value(mrb->exc);
-+          /* VxAce3DS: like CRuby, rescue sets $! (games' error loggers read it) */
-+          if (mrb->exc->tt == MRB_TT_EXCEPTION) mrb_gv_set(mrb, mrb_intern_lit(mrb, "$!"), exc);
-           break;
-         default:
-           mrb_assert(!"bad mrb_type");
-@@ -3577,13 +3708,13 @@ RETRY_TRY_BLOCK:
+@@ -3577,13 +3756,13 @@ RETRY_TRY_BLOCK:
      CASE(OP_SSEND, BBB) {
        regs[a] = regs[0];
      }
@@ -2630,7 +3057,7 @@ index c1faed2..144a7a3 100644
  
      CASE(OP_SSENDB, BBB) {
        regs[a] = regs[0];
-@@ -3591,12 +3722,46 @@ RETRY_TRY_BLOCK:
+@@ -3591,12 +3770,46 @@ RETRY_TRY_BLOCK:
      goto L_SENDB;
  
      CASE(OP_SEND, BBB)
@@ -2679,7 +3106,7 @@ index c1faed2..144a7a3 100644
  
      L_SEND_SYM:
      c = 1;
-@@ -3608,6 +3773,143 @@ RETRY_TRY_BLOCK:
+@@ -3608,6 +3821,143 @@ RETRY_TRY_BLOCK:
      L_SENDB:
      mid = irep->syms[b];
      L_SENDB_SYM:
@@ -2823,7 +3250,7 @@ index c1faed2..144a7a3 100644
      {
        mrb_method_t m;
        mrb_value recv, blk;
-@@ -3715,7 +4017,7 @@ RETRY_TRY_BLOCK:
+@@ -3715,7 +4065,7 @@ RETRY_TRY_BLOCK:
            irep = p->body.irep;
            stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
            ci->pc = irep->iseq;
@@ -2832,7 +3259,7 @@ index c1faed2..144a7a3 100644
          }
          else {
            if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
-@@ -3731,6 +4033,9 @@ RETRY_TRY_BLOCK:
+@@ -3731,6 +4081,9 @@ RETRY_TRY_BLOCK:
  
        /* cfunc epilogue */
        mrb_gc_arena_shrink(mrb, ai);
@@ -2842,7 +3269,7 @@ index c1faed2..144a7a3 100644
        if (mrb_unlikely(mrb->exc)) goto L_RAISE;
        ci = mrb->c->ci;
        if (!ci->u.keep_context) { /* return from context modifying method (resume/yield) */
-@@ -3747,6 +4052,9 @@ RETRY_TRY_BLOCK:
+@@ -3747,6 +4100,9 @@ RETRY_TRY_BLOCK:
        ci->stack[0] = recv;
        /* pop stackpos */
        ci = cipop(mrb);
@@ -2852,7 +3279,7 @@ index c1faed2..144a7a3 100644
        JUMP;
      }
  
-@@ -3767,7 +4075,7 @@ RETRY_TRY_BLOCK:
+@@ -3767,7 +4123,7 @@ RETRY_TRY_BLOCK:
        ci = mrb->c->ci;
        if (r == VM_RAISE) goto L_RAISE;
        if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
@@ -2861,7 +3288,7 @@ index c1faed2..144a7a3 100644
      }
  
      CASE(OP_BLKCALL, BB) {
-@@ -3776,6 +4084,33 @@ RETRY_TRY_BLOCK:
+@@ -3776,6 +4132,33 @@ RETRY_TRY_BLOCK:
          mrb_raisef(mrb, E_TYPE_ERROR, "wrong type %T (expected Proc)", regs[a]);
        }
        const struct RProc *p = mrb_proc_ptr(regs[a]);
@@ -2895,7 +3322,7 @@ index c1faed2..144a7a3 100644
        /* CINFO_NONE rather than CINFO_DIRECT: the proc runs inside this
           mrb_vm_exec(), so a break crossing this frame is unwound here. The
           unwind throws past any frame it finds carrying another cci, out to a
-@@ -3785,7 +4120,7 @@ RETRY_TRY_BLOCK:
+@@ -3785,7 +4168,7 @@ RETRY_TRY_BLOCK:
        ci = mrb->c->ci;
        if (r == VM_RAISE) goto L_RAISE;
        if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
@@ -2904,7 +3331,7 @@ index c1faed2..144a7a3 100644
      }
  
      CASE(OP_SUPER, BB) {
-@@ -3817,6 +4152,13 @@ RETRY_TRY_BLOCK:
+@@ -3817,6 +4200,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_ENTER, W) {
@@ -2918,7 +3345,7 @@ index c1faed2..144a7a3 100644
        if (vm_op_enter(mrb, a) == VM_RAISE) goto L_RAISE;
        ci = mrb->c->ci;
        irep = ci->proc->body.irep;
-@@ -3927,6 +4269,17 @@ RETRY_TRY_BLOCK:
+@@ -3927,6 +4317,17 @@ RETRY_TRY_BLOCK:
      L_RETURN_FALSE:
        v = mrb_false_value();
      L_RETURN:
@@ -2936,7 +3363,7 @@ index c1faed2..144a7a3 100644
        /* cipop below may allocate (env unshare), and the returning frame's
           slots are no longer scanned after the pop, so keep a heap return
           value in the arena; immediates need no protection and skipping the
-@@ -4015,8 +4368,58 @@ RETRY_TRY_BLOCK:
+@@ -4015,8 +4416,58 @@ RETRY_TRY_BLOCK:
  
        ci[1].stack[0] = v;
        mrb_gc_arena_restore(mrb, ai);
@@ -2995,7 +3422,7 @@ index c1faed2..144a7a3 100644
  
      CASE(OP_BLKPUSH, BS) {
        if (vm_op_blkpush(mrb, a, b) == VM_RAISE) goto L_RAISE;
-@@ -4447,6 +4850,14 @@ RETRY_TRY_BLOCK:
+@@ -4447,6 +4898,14 @@ RETRY_TRY_BLOCK:
      CASE(OP_STRING, BB) {
        mrb_int len;
  

@@ -108,14 +108,22 @@ static mrb_value g_noop(mrb_state* mrb, mrb_value self) { return mrb_nil_value()
 
 static mrb_value g_freeze(mrb_state* mrb, mrb_value self) { graphics_freeze(); return mrb_nil_value(); }
 
-/* transition(duration = 10, filename = "", vague = 40). Transition images aren't used yet: plain crossfade. */
+/* transition(duration = 10, filename = "", vague = 40) */
 static mrb_value g_transition(mrb_state* mrb, mrb_value self)
 {
 	mrb_int duration = 10, vague = 40;
 	mrb_value filename = mrb_nil_value();
 	mrb_get_args(mrb, "|ioi", &duration, &filename, &vague);
-	if (mrb_string_p(filename) && RSTRING_LEN(filename) > 0) rgss_warn_once("Graphics.transition with an image (using a fade)");
-	if (!graphics_transition((int)duration)) mrb_raise(mrb, quit_class, "application closing");
+	bool ok;
+	if (mrb_string_p(filename) && RSTRING_LEN(filename) > 0 && duration > 0)
+	{
+		mrb_value picture = mrb_obj_new(mrb, rgss_bitmap_class, 1, &filename);
+		Bitmap* b = bitmap_get(mrb, picture);
+		ok = graphics_transition_map((int)duration, bitmap_pixels(mrb, b), b->width, b->height, (int)vague);
+		mrb_funcall(mrb, picture, "dispose", 0);
+	}
+	else ok = graphics_transition((int)duration);
+	if (!ok) mrb_raise(mrb, quit_class, "application closing");
 	return mrb_nil_value();
 }
 
@@ -417,6 +425,8 @@ void ruby_run(void)
 	}
 	free(code);
 
+	if (mrb->exc) report_exception(mrb);
+	mrb_load_string(mrb, "while $__vx_at_exit && (b = $__vx_at_exit.pop); b.call; end");   /* Kernel#at_exit */
 	if (mrb->exc) report_exception(mrb);
 	mrb_close(mrb);
 }

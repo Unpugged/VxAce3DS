@@ -46,12 +46,13 @@ static bool is_dir(const char* p) { return rgss_path_kind(p) == RGSS_PATH_DIR; }
 
 static bool device_path(const char* p) { return strchr(p, ':') != NULL; }
 
-/* Game-relative path with forward slashes and no leading "./". */
-static size_t clean_glob(const char* in, char* out, size_t size)
+/* Game-relative path with forward slashes and no leading "./". In a pattern, a backslash before a special character
+ * stays: it makes that character an ordinary one. */
+static size_t clean_glob(const char* in, char* out, size_t size, bool pattern)
 {
 	size_t n = 0;
 	if (strncmp(in, "./", 2) == 0 || strncmp(in, ".\\", 2) == 0) in += 2;
-	for (; *in && n + 1 < size; in++) out[n++] = *in == '\\' ? '/' : *in;
+	for (; *in && n + 1 < size; in++) out[n++] = *in == '\\' && !(pattern && in[1] && strchr("*?[]{}\\", in[1])) ? '/' : *in;
 	out[n] = 0;
 	return n;
 }
@@ -60,7 +61,7 @@ static size_t clean_glob(const char* in, char* out, size_t size)
  * '/' doesn't exist. (Glob patterns keep theirs: one ending in a slash matches only folders.) */
 static void clean_rel(const char* in, char* out, size_t size)
 {
-	size_t n = clean_glob(in, out, size);
+	size_t n = clean_glob(in, out, size, false);
 	while (n > 1 && out[n - 1] == '/') out[--n] = 0;
 }
 
@@ -467,7 +468,10 @@ static mrb_value f_rename(mrb_state* mrb, mrb_value self)
 
 /* ================================================================ Dir */
 
-/* Glob match for one path component: * and ?, case-insensitive like Windows. */
+static char lower(char c) { return c >= 'A' && c <= 'Z' ? c | 0x20 : c; }
+
+/* Glob match for one path component: *, ?, [abc], [a-z], [^a] and \ before a character that is meant literally.
+ * Case-insensitive like Windows. */
 static bool glob_match(const char* pat, const char* s)
 {
 	for (; *pat; pat++, s++)
@@ -481,7 +485,25 @@ static bool glob_match(const char* pat, const char* s)
 			return false;
 		}
 		if (!*s) return false;
-		if (*pat != '?' && (*pat | 0x20) != (*s | 0x20) && *pat != *s) return false;
+		if (*pat == '?') continue;
+		const char* end = *pat == '[' && pat[1] ? strchr(pat + 2, ']') : NULL;
+		if (end)
+		{
+			bool no = pat[1] == '^' || pat[1] == '!', in = false;
+			char c = lower(*s);
+			for (const char* p = pat + 1 + no; p < end; p++)
+			{
+				if (*p == '\\' && p + 1 < end) p++;
+				char from = lower(*p), to = from;
+				if (p[1] == '-' && p + 2 < end) { to = lower(p[2]); p += 2; }
+				if (c >= from && c <= to) in = true;
+			}
+			if (in == no) return false;
+			pat = end;
+			continue;
+		}
+		if (*pat == '\\' && pat[1]) pat++;
+		if (lower(*pat) != lower(*s)) return false;
 	}
 	return !*s;
 }
@@ -522,7 +544,7 @@ static void glob_walk(mrb_state* mrb, const char* real, const char* prefix, cons
 	bool globstar = strcmp(comp, "**") == 0;
 	if (globstar) glob_walk(mrb, real, prefix, rest, out, seen, depth + 1);   /* zero folders */
 
-	if (!globstar && !strpbrk(comp, "*?"))
+	if (!globstar && !strpbrk(comp, "*?["))
 	{
 		snprintf(sub_real, sizeof(sub_real), "%s/%s", real, comp);
 		rgss_path_fix_case(sub_real);
@@ -547,17 +569,16 @@ static void glob_walk(mrb_state* mrb, const char* real, const char* prefix, cons
 	closedir(d);
 }
 
-/* Dir.glob(pattern), case-insensitive, with *, ? and ** (no [] or {}). */
+/* Dir.glob(pattern), case-insensitive, with *, ?, [] and ** ({} is done in 60_compat.rb). */
 static void glob_one(mrb_state* mrb, const char* pattern, mrb_value out, mrb_value seen)
 {
 	char rel[512];
-	clean_glob(pattern, rel, sizeof(rel));
-	if (strpbrk(rel, "[{")) rgss_warn_once("Dir.glob with [ ] or { } patterns");
+	clean_glob(pattern, rel, sizeof(rel), true);
 
 	/* Literal leading folders are resolved directly; the walk starts at the first wildcard. */
 	char base[512] = "", prefix[512] = "";
 	const char* pat = rel;
-	const char* wild = strpbrk(rel, "*?");
+	const char* wild = strpbrk(rel, "*?[");
 	const char* cut = NULL;
 	for (const char* p = rel; *p && (!wild || p < wild); p++) if (*p == '/') cut = p;
 	if (cut)

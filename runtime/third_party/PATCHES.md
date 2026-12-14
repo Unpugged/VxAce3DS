@@ -126,6 +126,28 @@ To run without it, make an empty file `sd:/rpgcia/vxace3ds/nojit`. `tests/jit.rb
 its output has to be the same with and without the compiler, and on the PC (`mruby.exe tests/jit.rb`). Run it with
 `MRB_JIT_HOT` set to 1 as well after changing the compiler.
 
+### Ruby 1.9 behaviour that game scripts rely on
+
+Found by comparing with the games' own engine (`reference/README.md`).
+
+- `$!` and `$@` hold the exception being handled, and are restored when a `rescue` or `ensure` body is left, however that
+  happens. Upstream leaves `$!` set, and `alias new old unless $!` (the usual way to survive F12 in VX Ace scripts) was
+  skipped. The compiler records where `rescue` bodies are (`MRB_CATCH_HANDLING` entries in the handler table);
+  `mrb_errinfo()` in `src/vm.c` looks up which of them is running, so nothing is done while no error happens.
+- `defined?(object.method)`, `defined?(A::B::C)` and other expressions, instead of always nil (`__defined_call?`).
+- `def`, `alias` and `undef` inside `def self.x` work on the class the method is written in, not on its singleton class, also
+  through `eval`; inside a module's method they work on the module (`check_target_class` in `src/vm.c`). Scripts that make
+  methods from note tags with `eval "def ..."` depend on it.
+- `sprintf`'s width and precision count characters, not bytes, for `%s` and `%c`.
+- `rand(-5)` is `rand(5)`.
+- `ObjectSpace.each_object(Class)` leaves out singleton classes, and those can be compared with `<=`. Scripts look for all
+  subclasses of a class this way.
+- Regular expressions know `\p{Hiragana}`, `\p{Katakana}`, `\p{Han}`, `\p{Alpha}` and the like (`expand_properties` in
+  `re_compile.c`).
+
+Known to differ still: `instance_eval("def x; end")` inside a class method, and `def Other.x; def y; end; end` outside of a class,
+define on the wrong one of the two classes.
+
 ### Wrong sums of big negative numbers
 
 `mrbgems/mruby-bigint/core/bigint.c`: where `Integer` has 32 bits, adding to a negative Bignum could turn it positive
@@ -134,3 +156,11 @@ Upstream bug, worth reporting.
 
 `source/ruby/05_collections.rb` belongs with the method calls above: Array and Hash iterators that upstream only has in Enumerable, where
 every element costs a temporary array.
+
+## minimp3 (`minimp3/`, CC0)
+
+Unchanged. Decodes the MP3 files some games use for music and sound effects (`source/rgss/mp3_impl.c`).
+
+## stb_vorbis (`stb/stb_vorbis.c`)
+
+A page position of -1 is accepted: it means that no packet ends on the page, which happens in files with a big embedded picture.
