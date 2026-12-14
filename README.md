@@ -49,7 +49,6 @@ vxace extract <game> <output-folder>
 
 | Folder | Contents |
 |---|---|
-| `Archives/Rgss3aArchive.cs` | RGSS3A (`Game.rgss3a`) reader: XOR-keyed index and per-file stream decryption |
 | `Ruby/MarshalReader.cs` | Ruby Marshal 4.8 reader for `.rvdata2` (all types, object/symbol links, string encodings) |
 | `Game/VxAceGame.cs` | One view over loose files plus the archive (the archive wins, as in RGSS) |
 | `Game/ScriptsFile.cs` | `Scripts.rvdata2`: `[id, name, zlib(code)]` sections |
