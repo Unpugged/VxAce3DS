@@ -329,127 +329,49 @@ class Window
   end
 end
 
-# A bitmap repeated across the screen (or viewport). The sprite shows a window into a
-# bitmap pre-tiled to one screen plus one tile, so scrolling only moves src_rect.
+# A bitmap repeated across the screen (or viewport). sprite.c does the repeating.
 class Plane
-  @@live = []
-
-  def self.__sync_all
-    @@live.each(&:__sync)
-  end
-
-  attr_reader :__bitmap, :__viewport, :__z, :__ox, :__oy, :__zoom_x, :__zoom_y
-  alias_method :bitmap, :__bitmap
-  alias_method :viewport, :__viewport
-  alias_method :z, :__z
-  alias_method :ox, :__ox
-  alias_method :oy, :__oy
-  alias_method :zoom_x, :__zoom_x
-  alias_method :zoom_y, :__zoom_y
-  attr_reader :__visible
-  attr_writer :__visible
-  alias_method :visible, :__visible
-  alias_method :visible=, :__visible=
-
   def initialize(viewport = nil)
     @__sprite = Sprite.new(viewport)
-    @__viewport = viewport
-    @__bitmap = nil
-    @__tiled = nil
-    @__tiled_key = nil
-    @__z = 0
-    @__ox = @__oy = 0
-    @__zoom_x = @__zoom_y = 1.0
-    @__visible = true
-    @__disposed = false
-    @@live << self
+    @__sprite.__repeat = true
   end
 
-  def dispose
-    return if @__disposed
-    @__disposed = true
-    @@live.delete(self)
-    @__tiled.dispose if @__tiled
-    @__sprite.dispose
-  end
+  def dispose = @__sprite.dispose
+  def disposed? = @__sprite.disposed?
 
-  def disposed? = @__disposed
+  def bitmap = @__sprite.bitmap
+  def viewport = @__sprite.viewport
+  def visible = @__sprite.visible
+  def z = @__sprite.z
+  def ox = @__sprite.ox
+  def oy = @__sprite.oy
+  def zoom_x = @__sprite.zoom_x
+  def zoom_y = @__sprite.zoom_y
+  def opacity = @__sprite.opacity
+  def blend_type = @__sprite.blend_type
+  def color = @__sprite.color
+  def tone = @__sprite.tone
 
-  def bitmap=(b)
-    @__bitmap = b
-  end
-
-  def viewport=(v)
-    @__viewport = v
-    @__sprite.viewport = v
-  end
-
-  def z=(v)
-    @__z = v.to_i
-    @__sprite.z = @__z
-  end
-
-  def ox=(v); @__ox = v; end
-  def oy=(v); @__oy = v; end
-  def zoom_x=(v); @__zoom_x = v.to_f; end
-  def zoom_y=(v); @__zoom_y = v.to_f; end
-
-  %w[opacity blend_type color tone].each do |name|
-    define_method(name) { @__sprite.send(name) }
-    define_method("#{name}=") { |v| @__sprite.send("#{name}=", v) }
-  end
-
-  def __sync
-    return if @__disposed
-    b = @__bitmap
-    b = nil if b && b.disposed?
-    if !@__visible || b.nil? || b.width <= 0 || b.height <= 0 || @__zoom_x <= 0 || @__zoom_y <= 0
-      @__sprite.visible = false
-      return
-    end
-    if @__viewport
-      r = @__viewport.rect
-      sw, sh = r.width, r.height
-    else
-      sw, sh = Graphics.width, Graphics.height
-    end
-    # Area in bitmap pixels needed to cover the screen at this zoom.
-    vw = (sw / @__zoom_x).ceil
-    vh = (sh / @__zoom_y).ceil
-    key = [b.object_id, vw, vh]
-    if key != @__tiled_key
-      @__tiled.dispose if @__tiled
-      tw = ((vw + b.width * 2 - 1) / b.width) * b.width
-      th = ((vh + b.height * 2 - 1) / b.height) * b.height
-      @__tiled = Bitmap.new(tw, th)
-      y = 0
-      while y < th
-        x = 0
-        while x < tw
-          @__tiled.blt(x, y, b, b.rect)
-          x += b.width
-        end
-        y += b.height
-      end
-      @__tiled_key = key
-      @__sprite.bitmap = @__tiled
-    end
-    sx = (@__ox / @__zoom_x).to_i % b.width
-    sy = (@__oy / @__zoom_y).to_i % b.height
-    @__sprite.src_rect = Rect.new(sx, sy, vw, vh)
-    @__sprite.zoom_x = @__zoom_x
-    @__sprite.zoom_y = @__zoom_y
-    @__sprite.visible = true
-  end
+  def bitmap=(v); @__sprite.bitmap = v; end
+  def viewport=(v); @__sprite.viewport = v; end
+  def visible=(v); @__sprite.visible = v; end
+  def z=(v); @__sprite.z = v; end
+  def ox=(v); @__sprite.ox = v; end
+  def oy=(v); @__sprite.oy = v; end
+  def zoom_x=(v); @__sprite.zoom_x = v; end
+  def zoom_y=(v); @__sprite.zoom_y = v; end
+  def opacity=(v); @__sprite.opacity = v; end
+  def blend_type=(v); @__sprite.blend_type = v; end
+  def color=(v); @__sprite.color = v; end
+  def tone=(v); @__sprite.tone = v; end
 end
 
-# Bring every Window and Plane up to date before a frame is drawn or captured.
+# Bring every Window up to date before a frame is drawn or captured.
 class << Graphics
   %i[update wait fadeout fadein freeze transition snap_to_bitmap].each do |name|
     alias_method :"__vx_#{name}", name
     define_method(name) do |*args|
       Window.__sync_all
-      Plane.__sync_all
       send(:"__vx_#{name}", *args)
     end
   end

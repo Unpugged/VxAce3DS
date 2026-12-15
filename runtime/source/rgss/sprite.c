@@ -198,6 +198,7 @@ typedef struct
 	int opacity, blend_type, bush_depth, bush_opacity;
 	int wave_amp, wave_length, wave_speed;
 	double wave_phase;
+	bool repeat;   /* a Plane's */
 	bool mirror, visible, disposed;
 	Flash flash;
 } Sprite;
@@ -277,9 +278,8 @@ static RgssRect sprite_shown(const Sprite* s, const RgssRect* sr, float ox, floa
 	return (RgssRect){ sr->x + x0, sr->y + y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 };
 }
 
-static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
+static void sprite_draw_one(Sprite* s, float ox, float oy, const Clip* clip)
 {
-	Sprite* s = (Sprite*)d;
 	if (!s->visible || s->opacity <= 0 || !s->bitmap || s->bitmap->disposed) return;
 	if (s->flash.hide && s->flash.remaining > 0) return;
 	if (s->zoom_x <= 0 || s->zoom_y <= 0) return;   /* RGSS draws nothing for a negative zoom */
@@ -333,6 +333,27 @@ static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 	sprite_draw_rows(s, &sr, sr.y, split, alpha, ox, oy, clip, tint_rgb, blend);
 	if (bush > 0)
 		sprite_draw_rows(s, &sr, split, sr.y + sr.height, alpha * s->bush_opacity / 255.0f, ox, oy, clip, tint_rgb, blend);
+}
+
+static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
+{
+	Sprite* s = (Sprite*)d;
+	if (!s->repeat) { sprite_draw_one(s, ox, oy, clip); return; }
+
+	/* A Plane: the picture over and over. Its ox and oy are in screen pixels. */
+	if (!s->bitmap || s->bitmap->disposed || s->zoom_x <= 0 || s->zoom_y <= 0) return;
+	float w = (float)(s->bitmap->width * s->zoom_x), h = (float)(s->bitmap->height * s->zoom_y);
+	if (w < 1 || h < 1) return;
+	int keep_ox = s->ox, keep_oy = s->oy;
+	ox -= s->ox;
+	oy -= s->oy;
+	s->ox = s->oy = 0;
+	ox += floorf((clip->x0 - ox) / w) * w;
+	oy += floorf((clip->y0 - oy) / h) * h;
+	for (int j = 0; oy + j * h < clip->y1; j++)
+		for (int i = 0; ox + i * w < clip->x1; i++) sprite_draw_one(s, ox + i * w, oy + j * h, clip);
+	s->ox = keep_ox;
+	s->oy = keep_oy;
 }
 
 static mrb_value sp_init(mrb_state* mrb, mrb_value self)
@@ -423,6 +444,12 @@ static mrb_value sp_flash(mrb_state* mrb, mrb_value self)
 	return mrb_nil_value();
 }
 
+static mrb_value sp_set_repeat(mrb_state* mrb, mrb_value self)
+{
+	sprite_get(mrb, self)->repeat = mrb_test(mrb_get_arg1(mrb));
+	return mrb_nil_value();
+}
+
 static mrb_value sp_update(mrb_state* mrb, mrb_value self)
 {
 	Sprite* s = sprite_get(mrb, self);
@@ -497,6 +524,7 @@ void rgss_init_sprite(mrb_state* mrb)
 	mrb_define_method(mrb, c, "update", sp_update, MRB_ARGS_NONE());
 	mrb_define_method(mrb, c, "width", sp_width, MRB_ARGS_NONE());
 	mrb_define_method(mrb, c, "height", sp_height, MRB_ARGS_NONE());
+	mrb_define_method(mrb, c, "__repeat=", sp_set_repeat, MRB_ARGS_REQ(1));
 	DEF_RW(c, "bitmap", sp_bitmap, sp_set_bitmap);
 	DEF_RW(c, "viewport", sp_viewport, sp_set_viewport);
 	DEF_RW(c, "src_rect", sp_src_rect, sp_set_src_rect);
