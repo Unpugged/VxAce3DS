@@ -85,3 +85,6 @@ C3D_Tex* graphics_missing_tex(void);
 
 /* Frees textures released during the previous frame (bitmap.c). */
 void bitmap_free_pending(void);
+/* Deletes textures that weren't drawn in the last frame until `need` bytes of linear memory are free; true if it
+ * freed any. Main thread. They come back when drawn again. */
+bool bitmap_free_linear(size_t need);

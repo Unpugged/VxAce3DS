@@ -22,6 +22,7 @@
 #include <mruby/string.h>
 #include <mruby/variable.h>
 
+#include "heap.h"
 #include "prof.h"
 #include "rgss/binding.h"
 
@@ -488,6 +489,7 @@ static mrb_value marshal_load_bytes(mrb_state* mrb, const uint8_t* data, size_t 
 	 * rescans an ever-larger heap: a 800 KB map took ~50 s on a New 3DS, mostly in GC. Turn it
 	 * off for the load (put back even if the data is bad) and let the next cycle catch up. */
 	mrb_bool was_disabled = mrb->gc.disabled;
+	if (size > 64 * 1024 && rgss_can_collect() && heap_would_grow(size * 10)) mrb_full_gc(mrb);   /* objects take about that */
 	mrb->gc.disabled = TRUE;
 	mrb_bool failed;
 	mrb_value v = mrb_protect_error(mrb, load_body, &L, &failed);

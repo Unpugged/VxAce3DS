@@ -67,4 +67,7 @@ void rgss_init_movie(mrb_state* mrb);    /* Movie (VXM decoder) */
 /* Logs a message only the first time it's seen (for unimplemented features). */
 void rgss_warn_once(const char* what);
 
+/* Whether a failed allocation would make mruby collect garbage now (ruby.c). */
+bool rgss_can_collect(void);
+
 #endif

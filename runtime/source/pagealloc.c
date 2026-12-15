@@ -4,7 +4,7 @@
  * multi-megabyte image buffers among millions of small Ruby objects, and after a while the heap
  * is half empty yet has no hole big enough for the next image. So malloc, calloc, realloc and free
  * are wrapped (the linker's --wrap): blocks of BIG_MIN bytes or more are mapped page by page with
- * svcControlMemory in the address space after the malloc heap's reservation (heap.c), and freeing one returns its pages
+ * svcControlMemory, from the end of the heap's address space down (heap.c), and freeing one returns its pages
  * to the system. Physical memory never fragments; only addresses can, and there are more of those
  * than memory. Small blocks, and big ones when no pages are left, still come from the heap. */
 
@@ -24,11 +24,9 @@ void __real_free(void* p);
 #define PAGE 0x1000u
 #define BIG_MIN (128u * 1024)
 #define HEADER 16u              /* keeps the 8-byte alignment malloc promises, and then some */
-#define AREA_END 0x10000000u    /* end of the kernel's heap area */
-#define MAX_PAGES ((AREA_END - OS_HEAP_AREA_BEGIN) / PAGE)
+#define AREA_PAGES ((HEAP_AREA_END - OS_HEAP_AREA_BEGIN) / PAGE)
 
-static u32 area_begin, area_pages;
-static uint32_t used_map[MAX_PAGES / 32];   /* one bit per page of address space */
+static uint32_t used_map[AREA_PAGES / 32];   /* one bit per page of address space */
 static size_t mapped_bytes, peak_bytes;
 static int live_small;   /* bytes in heap (not page) blocks; strdup and friends skip the wrappers, so it drifts a little */
 static LightLock lock;
@@ -45,26 +43,24 @@ static void mark(u32 first, u32 n, bool used)
 static void init(void)
 {
 	LightLock_Init(&lock);
-	area_begin = OS_HEAP_AREA_BEGIN + HEAP_RESERVE;
-	area_pages = area_begin < AREA_END ? (AREA_END - area_begin) / PAGE : 0;
 	ready = true;
 }
 
 static bool in_area(const void* p)
 {
 	u32 a = (u32)(uintptr_t)p;
-	return ready && a >= area_begin && a < area_begin + area_pages * PAGE;
+	return ready && a >= heap_top() && a < HEAP_AREA_END;
 }
 
-/* First run of n free pages, or -1. */
+/* Highest run of n free pages above the malloc heap, or -1. */
 static int find_run(u32 n)
 {
-	u32 run = 0;
-	for (u32 i = 0; i < area_pages; i++)
+	int run = 0, floor = (int)((heap_mapped() + PAGE - 1) / PAGE);
+	for (int i = AREA_PAGES - 1; i >= floor; i--)
 	{
-		if ((i & 31) == 0 && used_map[i >> 5] == 0xFFFFFFFFu) { run = 0; i += 31; continue; }
-		if (page_used(i)) { run = 0; continue; }
-		if (++run == n) return (int)(i + 1 - n);
+		if ((i & 31) == 31 && used_map[i >> 5] == 0xFFFFFFFFu) { run = 0; i -= 31; continue; }
+		if (page_used((u32)i)) { run = 0; continue; }
+		if (++run == (int)n) return i;
 	}
 	return -1;
 }
@@ -72,7 +68,7 @@ static int find_run(u32 n)
 static bool map_pages(u32 first, u32 n)
 {
 	u32 out;
-	if (R_FAILED(svcControlMemory(&out, area_begin + first * PAGE, 0, n * PAGE, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+	if (R_FAILED(svcControlMemory(&out, OS_HEAP_AREA_BEGIN + first * PAGE, 0, n * PAGE, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
 		return false;
 	mark(first, n, true);
 	mapped_bytes += n * PAGE;
@@ -83,7 +79,7 @@ static bool map_pages(u32 first, u32 n)
 static void unmap_pages(u32 first, u32 n)
 {
 	u32 out;
-	svcControlMemory(&out, area_begin + first * PAGE, 0, n * PAGE, MEMOP_FREE, 0);
+	svcControlMemory(&out, OS_HEAP_AREA_BEGIN + first * PAGE, 0, n * PAGE, MEMOP_FREE, 0);
 	mark(first, n, false);
 	mapped_bytes -= n * PAGE;
 }
@@ -92,19 +88,19 @@ static u32 pages_for(size_t size) { return (u32)((size + HEADER + PAGE - 1) / PA
 
 /* The header holds the block's page count. */
 static u32* header_of(void* p) { return (u32*)((uint8_t*)p - HEADER); }
-static u32 first_page_of(void* p) { return ((u32)(uintptr_t)p - HEADER - area_begin) / PAGE; }
+static u32 first_page_of(void* p) { return ((u32)(uintptr_t)p - HEADER - OS_HEAP_AREA_BEGIN) / PAGE; }
 
 static void* big_alloc(size_t size)
 {
 	if (!ready) init();
-	if (size > AREA_END) return NULL;
+	if (size > HEAP_AREA_END - OS_HEAP_AREA_BEGIN) return NULL;
 	u32 n = pages_for(size);
 	LightLock_Lock(&lock);
 	void* r = NULL;
 	int first = find_run(n);
 	if (first >= 0 && map_pages((u32)first, n))
 	{
-		u32* h = (u32*)(uintptr_t)(area_begin + (u32)first * PAGE);
+		u32* h = (u32*)(uintptr_t)(OS_HEAP_AREA_BEGIN + (u32)first * PAGE);
 		h[0] = n;
 		r = (uint8_t*)h + HEADER;
 	}
@@ -130,7 +126,7 @@ static bool big_resize(void* p, size_t size)
 	else
 	{
 		for (u32 i = first + have; i < first + want; i++)
-			if (i >= area_pages || page_used(i)) { ok = false; break; }
+			if (i >= AREA_PAGES || page_used(i)) { ok = false; break; }
 		ok = ok && map_pages(first + have, want - have);
 	}
 	if (ok) header_of(p)[0] = want;
@@ -221,4 +217,11 @@ size_t pagealloc_live(void)
 {
 	int small = __atomic_load_n(&live_small, __ATOMIC_RELAXED);
 	return mapped_bytes + (small > 0 ? (size_t)small : 0);
+}
+
+u32 pagealloc_lowest(void)
+{
+	for (u32 i = 0; i < AREA_PAGES; i++)
+		if (page_used(i)) return OS_HEAP_AREA_BEGIN + i * PAGE;
+	return HEAP_AREA_END;
 }

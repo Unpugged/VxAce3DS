@@ -5,15 +5,17 @@
  * needs lots of small Ruby objects, while drawing characters needs lots of big pixel buffers, and
  * a fixed split runs out on one side while the other side has memory to spare.
  *
- * So the heap only reserves address space (HEAP_RESERVE bytes from OS_HEAP_AREA_BEGIN) and maps
- * physical pages as sbrk grows into it; pagealloc uses the address space after the reservation.
- * Both draw on the same physical memory, and whichever needs it gets it. When sbrk can't map more,
- * malloc fails and the caller can evict cached bitmaps and retry. */
+ * So the heap maps physical pages as sbrk grows up from OS_HEAP_AREA_BEGIN, and pagealloc places its
+ * blocks from the top of the same 126 MB of addresses down. Both draw on the same physical memory, and
+ * whichever needs it gets it. When sbrk can't map more (no memory, or one of pagealloc's blocks is in
+ * the way; the kernel refuses both), malloc fails and the caller can evict cached bitmaps and retry. */
 
 #include <3ds.h>
 #include <errno.h>
+#include <malloc.h>
 #include <reent.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "heap.h"
 
@@ -67,6 +69,10 @@ static void raise_app_memory(void)
 static u32 mapped_end;   /* first unmapped address after the heap */
 static char* brk;
 
+#define GROW_FREELY (24u * 1024 * 1024)   /* heap_grew: from here, */
+#define GROW_STEP (4u * 1024 * 1024)      /* every this much */
+static u32 grow_mark = OS_HEAP_AREA_BEGIN + GROW_FREELY;
+
 static u32 round_page(u32 n) { return (n + PAGE - 1) & ~(PAGE - 1); }
 
 void __system_allocateHeaps(void)
@@ -99,7 +105,7 @@ void __system_allocateHeaps(void)
 	mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
 
 	fake_heap_start = (char*)__ctru_heap;
-	fake_heap_end = (char*)(__ctru_heap + HEAP_RESERVE);
+	fake_heap_end = (char*)HEAP_AREA_END;
 }
 
 static bool grow_to(u32 end)
@@ -151,5 +157,23 @@ void* _sbrk_r(struct _reent* r, ptrdiff_t incr)
 	return old;
 }
 
+bool heap_grew(void)
+{
+	if (heap_top() < grow_mark) return false;
+	grow_mark = heap_top() + GROW_STEP;
+	return true;
+}
+
+bool heap_would_grow(size_t bytes)
+{
+	struct mallinfo mi = mallinfo();
+	if (mi.fordblks >= bytes) return false;
+	u32 end = heap_top() + (bytes - mi.fordblks);
+	if (end <= grow_mark) return false;
+	grow_mark = end + GROW_STEP;
+	return true;
+}
+
+u32 heap_top(void) { return (u32)(uintptr_t)(brk ? brk : fake_heap_start); }
 size_t heap_mapped(void) { return mapped_end - __ctru_heap; }
 size_t heap_used(void) { return (u32)(uintptr_t)(brk ? brk : fake_heap_start) - __ctru_heap; }

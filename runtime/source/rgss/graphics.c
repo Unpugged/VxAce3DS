@@ -77,6 +77,7 @@ static unsigned next_serial;
 
 /* Without mruby there are no bitmaps; bitmap.c overrides this when linked. */
 __attribute__((weak)) void bitmap_free_pending(void) {}
+__attribute__((weak)) bool bitmap_free_linear(size_t need) { (void)need; return false; }
 
 static int pow2(int v)
 {

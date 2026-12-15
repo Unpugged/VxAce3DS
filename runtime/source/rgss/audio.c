@@ -107,7 +107,8 @@ static bool wav_open(Decoder* d, FILE* f)
 		{
 			if (!have_fmt) return false;
 			if (format != 1 && format != 0xFFFE) return false;
-			if (d->channels < 1 || d->channels > 2 || (d->bits != 8 && d->bits != 16)) return false;
+			if (d->channels < 1 || d->channels > 2 || (d->bits != 8 && d->bits != 16 && d->bits != 24 && d->bits != 32)) return false;
+			if (format == 0xFFFE && d->bits == 32) return false;   /* could be float */
 			if (d->align != d->channels * d->bits / 8 || d->rate <= 0) return false;
 			d->data_off = ftell(f);
 			d->data_frames = size / d->align;
@@ -290,7 +291,7 @@ static bool dec_open_new(Decoder* d, const char* path)
 			return true;
 		}
 		fclose(f);
-		log_printf("Audio: %s is a WAV format that isn't supported (PCM 8/16-bit only)\n", path);
+		log_printf("Audio: %s is a WAV format that isn't supported (PCM only)\n", path);
 		return false;
 	}
 	if (!memcmp(magic, "ID3", 3) || ((u8)magic[0] == 0xFF && ((u8)magic[1] & 0xE0) == 0xE0))
@@ -378,10 +379,11 @@ static u32 dec_read(Decoder* d, s16* out, u32 n)
 			for (u32 i = 0; i < r; i++)
 			{
 				s16 l, rr;
-				if (d->bits == 16)
+				if (d->bits >= 16)   /* the top 16 bits of each sample */
 				{
-					l = (s16)rd_u16(tmp + i * d->align);
-					rr = d->channels == 2 ? (s16)rd_u16(tmp + i * d->align + 2) : l;
+					const u8* s = tmp + i * d->align + d->bits / 8 - 2;
+					l = (s16)rd_u16(s);
+					rr = d->channels == 2 ? (s16)rd_u16(s + d->bits / 8) : l;
 				}
 				else
 				{
@@ -666,6 +668,7 @@ static SeEntry* se_load(const char* name, Decoder* d)
 	while (g_se_bytes + bytes > SE_CACHE_BYTES && se_evict_one()) {}
 	s16* data = linearAlloc(bytes);
 	while (!data && se_evict_one()) data = linearAlloc(bytes);
+	while (!data && bitmap_free_linear(bytes)) data = linearAlloc(bytes);   /* textures come back when drawn */
 	if (!data)
 	{
 		log_printf("Audio: no memory for SE %s\n", name);

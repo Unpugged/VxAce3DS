@@ -13,6 +13,7 @@
 #include <mruby/variable.h>
 
 #include "controls.h"
+#include "heap.h"
 #include "jit.h"
 #include "log.h"
 #include "pagealloc.h"
@@ -31,6 +32,8 @@ static struct RClass* quit_class;
 static mrb_value g_update(mrb_state* mrb, mrb_value self)
 {
 	if (!graphics_update()) mrb_raise(mrb, quit_class, "application closing");
+	/* Garbage left lying around makes the heap grow, and it never shrinks; between frames nothing is half-built. */
+	if (heap_grew()) mrb_full_gc(mrb);
 	return mrb_nil_value();
 }
 
@@ -258,6 +261,13 @@ static mrb_value k_warn_once(mrb_state* mrb, mrb_value self)
 extern const uint8_t rgss_prelude[];
 extern size_t (*mrb_vxace_live_bytes)(void);   /* mruby src/gc.c */
 
+static mrb_state* the_mrb;
+
+bool rgss_can_collect(void)
+{
+	return the_mrb && !the_mrb->gc.collecting && !the_mrb->gc.disabled && !the_mrb->gc.iterating;
+}
+
 static void define_bindings(mrb_state* mrb)
 {
 	rgss_init_types(mrb);
@@ -395,6 +405,7 @@ void ruby_run(void)
 	mrb_vxace_live_bytes = pagealloc_live;   /* lets big dead buffers trigger a major collection */
 	mrb_state* mrb = mrb_open();
 	if (!mrb) { log_printf("mruby: out of memory\n"); return; }
+	the_mrb = mrb;
 	jit_init();
 	define_bindings(mrb);
 	mrb_load_irep(mrb, rgss_prelude);

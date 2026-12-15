@@ -8,11 +8,13 @@
 #include <string.h>
 
 #include "log.h"
+#include "heap.h"
 #include "pagealloc.h"
 #include "worker.h"
 #include "rgss/bitmap.h"
 #include "rgss/files.h"
 #include "rgss/graphics.h"
+#include "rgss/png.h"
 
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -75,13 +77,14 @@ static size_t packed_bytes;
 /* One line on where memory has gone, for out-of-memory errors. */
 const char* bitmap_mem_report(void)
 {
-	static char buf[320];
+	static char buf[384];
 	struct mallinfo mi = mallinfo();
-	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB",
+	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB; system free %lu KB, heap mapped to %08lx, lowest page %08lx",
 		(unsigned)(mi.uordblks / 1024), (unsigned)(mi.arena / 1024),
 		(unsigned)(pagealloc_mapped() / 1024), (unsigned)(pagealloc_peak() / 1024),
 		(unsigned long)(linearSpaceFree() / 1024), live_count, (unsigned)(live_bytes / 1024),
-		packed_count, (unsigned)(packed_bytes / 1024));
+		packed_count, (unsigned)(packed_bytes / 1024), (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024),
+		(unsigned long)(OS_HEAP_AREA_BEGIN + heap_mapped()), (unsigned long)pagealloc_lowest());
 	return buf;
 }
 
@@ -306,18 +309,27 @@ static bool image_maybe_oom(void)
 /* Clears stb's failure reason so a later failure isn't blamed on an old one. */
 static void image_clear_reason(void) { stbi__g_failure_reason = NULL; }
 
-/* stbi_load, making room by eviction if the heap is short. */
+/* Big PNGs through png.c, which needs half the memory; the rest through stb_image. */
+static uint8_t* decode_image(const char* path, int* w, int* h)
+{
+	int n, oom;
+	image_clear_reason();
+	uint8_t* px = png_load(path, w, h, &oom, 1000000);
+	if (px) return px;
+	if (oom) { stbi__g_failure_reason = "outofmem"; return NULL; }
+	return stbi_load(path, w, h, &n, 4);
+}
+
+/* decode_image, making room by eviction if the heap is short. */
 static uint8_t* load_image(const char* path, int* w, int* h)
 {
-	int n;
-	image_clear_reason();
-	uint8_t* px = stbi_load(path, w, h, &n, 4);
+	uint8_t* px = decode_image(path, w, h);
 	if (!px && image_maybe_oom())
 	{
 		bitmap_reclaim(4u << 20);
-		px = stbi_load(path, w, h, &n, 4);
+		px = decode_image(path, w, h);
 		if (!px && image_maybe_oom() && bitmap_reclaim(0))
-			px = stbi_load(path, w, h, &n, 4);
+			px = decode_image(path, w, h);
 	}
 	/* One bad read shouldn't end the game. Azahar sometimes loses half of a file's position (see
 	 * File#read in io.c); holding the file open makes the next open use another record. */
@@ -325,8 +337,7 @@ static uint8_t* load_image(const char* path, int* w, int* h)
 	{
 		const char* why = stbi_failure_reason();
 		FILE* hold = fopen(path, "rb");
-		image_clear_reason();
-		px = stbi_load(path, w, h, &n, 4);
+		px = decode_image(path, w, h);
 		if (hold) fclose(hold);
 		log_printf("Couldn't read %s (%s); tried again: %s\n", path, why, px ? "worked" : "failed too");
 	}
@@ -507,16 +518,37 @@ static void tile_changed(BitmapTile* t, int x0, int y0, int x1, int y1)
 	t->dirty = true;
 }
 
+static bool gpu_evict(size_t need);
+
+bool bitmap_free_linear(size_t need)
+{
+	if (gpu_evict(need)) return true;
+	size_t all = 0, drawn = 0;
+	int n = 0;
+	for (Bitmap* b = all_bitmaps; b; b = b->next)
+		for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+			if (b->tiles[i].created)
+			{
+				all += b->tiles[i].tex.size;
+				n++;
+				if (b->tiles[i].last_draw == draw_frame) drawn += b->tiles[i].tex.size;
+			}
+	log_printf("Linear memory: %lu KB free; %d textures hold %u KB, %u KB of them drawn in the last frame\n",
+		(unsigned long)(linearSpaceFree() / 1024), n, (unsigned)(all / 1024), (unsigned)(drawn / 1024));
+	return false;
+}
+
 /* Out of linear memory: delete tile textures not drawn this frame, least recently drawn first,
- * until `need` bytes plus some slack are free (the slack keeps it from running again for every
- * tile). Tiles whose bitmap still has its pixels go a little sooner: bringing those back is a
+ * `need` bytes' worth plus some slack (which keeps it from running again for every tile). What is
+ * free may be in pieces too small for the allocation, so it counts what it deletes, not what is
+ * free: the caller tries again, and calls again while this returns true. Tiles whose bitmap still has its pixels go a little sooner: bringing those back is a
  * swizzle, not a file decode. The GPU has finished every earlier frame (frames begin with
  * SYNCDRAW), so they can go at once. They're re-uploaded if drawn again. */
-static void gpu_evict(size_t need)
+static bool gpu_evict(size_t need)
 {
 	int n = 0;
-	size_t want = need + 512 * 1024;
-	while (linearSpaceFree() < want)
+	size_t want = need + 512 * 1024, freed = 0;
+	while (freed < want)
 	{
 		BitmapTile* best = NULL;
 		long best_key = 0;
@@ -533,13 +565,15 @@ static void gpu_evict(size_t need)
 			}
 		}
 		if (!best) break;
+		freed += best->tex.size;
 		C3D_TexDelete(&best->tex);
 		best->created = false;
 		tile_changed(best, 0, 0, best->w, best->h);
 		n++;
 	}
-	if (n) log_printf("Freed %d off-screen tile textures (linear free %lu KB)\n",
-		n, (unsigned long)(linearSpaceFree() / 1024));
+	if (n) log_printf("Freed %d off-screen tile textures, %u KB (linear free %lu KB)\n",
+		n, (unsigned)(freed / 1024), (unsigned long)(linearSpaceFree() / 1024));
+	return n > 0;
 }
 
 /* The smallest texture format that shows the tile's pixels unchanged: RGB565 when it's fully
@@ -644,11 +678,8 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 	if (!t->created)
 	{
 		bool ok = C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), fmt);
-		if (!ok)
-		{
-			gpu_evict(tex_bytes(t->w, t->h, fmt));
+		while (!ok && gpu_evict(tex_bytes(t->w, t->h, fmt)))
 			ok = C3D_TexInit(&t->tex, pow2(t->w), pow2(t->h), fmt);
-		}
 		if (!ok)
 		{
 			rgss_warn_once("texture allocation failed (out of linear memory; shown magenta)");
