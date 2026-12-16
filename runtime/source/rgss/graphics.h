@@ -26,6 +26,10 @@ void graphics_set_frame_count(unsigned n);
 int graphics_width(void);
 int graphics_height(void);
 void graphics_resize_screen(int width, int height);
+/* Where the game's picture goes on the 400x240 top screen for a ScreenSize (controls.h). */
+void graphics_screen_rect(int size, int* x, int* y, int* w, int* h);
+/* Presents the last frame again, e.g. after the screen size changed while the game is paused. */
+void graphics_reshow(void);
 int graphics_brightness(void);
 void graphics_set_brightness(int value);
 

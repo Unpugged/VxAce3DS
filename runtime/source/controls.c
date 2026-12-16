@@ -199,6 +199,7 @@ const char* button_short_name(int b) { return buttons[b].brief; }
 /* ---------------------------------------------------------------- .ini file
  *
  *   mode=keyboard
+ *   screen=fit
  *   [keyboard]
  *   Z=A
  *   UP=DUP+CIRCLEUP
@@ -208,6 +209,11 @@ const char* button_short_name(int b) { return buttons[b].brief; }
  * A section in the file replaces that whole map: keys it doesn't list have no button. */
 
 static const char* const mode_ids[CTL_MODE_COUNT] = { "keyboard", "xbox" };
+static const char* const screen_ids[SCREEN_SIZE_COUNT] = { "fit", "wider", "stretch" };
+static ScreenSize screen_size = SCREEN_FIT;
+
+ScreenSize controls_screen_size(void) { return screen_size; }
+void controls_set_screen_size(ScreenSize size) { if (size < SCREEN_SIZE_COUNT) screen_size = size; }
 
 static u32 parse_set(char* s)
 {
@@ -246,6 +252,8 @@ static bool load(void)
 		{
 			for (int m = 0; m < CTL_MODE_COUNT; m++)
 				if (strcasecmp(line, "mode") == 0 && strcasecmp(eq + 1, mode_ids[m]) == 0) mode = m;
+			for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
+				if (strcasecmp(line, "screen") == 0 && strcasecmp(eq + 1, screen_ids[z]) == 0) screen_size = z;
 			continue;
 		}
 		for (int t = 0; t < controls_target_count(section); t++)
@@ -261,6 +269,7 @@ bool controls_save(void)
 	FILE* f = fopen(ini_path, "w");
 	if (!f) { log_printf("Couldn't save the controls to %s\n", ini_path); return false; }
 	fprintf(f, "mode=%s\n", mode_ids[mode]);
+	fprintf(f, "screen=%s\n", screen_ids[screen_size]);
 	for (int m = 0; m < CTL_MODE_COUNT; m++)
 	{
 		fprintf(f, "\n[%s]\n", mode_ids[m]);
@@ -288,7 +297,8 @@ void controls_init(void)
 	snprintf(ini_path, sizeof(ini_path), CONTROLS_DIR "/%016llX.ini", tid);
 	for (int m = 0; m < CTL_MODE_COUNT; m++) controls_reset(m);
 	bool saved = load();
-	log_printf("Controls: %s, %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons");
+	log_printf("Controls: %s, %s; screen: %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
+	           screen_ids[screen_size]);
 }
 
 /* ---------------------------------------------------------------- each frame */

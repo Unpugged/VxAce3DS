@@ -1,4 +1,4 @@
-/* The controls screen (see ctlpanel.h).
+/* The controls and screen panels (see ctlpanel.h).
  *
  * Drawn by the CPU into a plain RGB565 picture that's copied to the bottom screen when something
  * changes, so it costs no GPU time and nothing at all while it's closed. All of its memory is
@@ -16,6 +16,7 @@
 #include "loadscreen.h"
 #include "log.h"
 #include "padart_bin.h"
+#include "rgss/graphics.h"
 #include "stb_truetype.h"
 #include "vlgothic_bin.h"
 
@@ -34,6 +35,7 @@
 #define C_ACCENT  COL(255, 208, 92)
 #define C_RED     COL(196, 66, 66)
 #define C_WHITE   COL(255, 255, 255)
+#define C_BLACK   COL(0, 0, 0)
 
 typedef struct { int x, y, w, h; } Rect;
 
@@ -537,6 +539,87 @@ static bool on_tap(int x, int y)
 	return true;
 }
 
+/* ---------------------------------------------------------------- screen panel */
+
+static const Rect size_rect[SCREEN_SIZE_COUNT] = { { 6, 36, 100, 130 }, { 110, 36, 100, 130 }, { 214, 36, 100, 130 } };
+static const char* const size_name[SCREEN_SIZE_COUNT] = { "Fit", "Wider", "Stretch" };
+static const char* const size_text[SCREEN_SIZE_COUNT][2] =
+{
+	{ "Keeps its shape,", "black bars" }, { "A little wider,", "thinner bars" }, { "Fills the screen,", "most stretched" },
+};
+
+/* The top screen at a fifth of its size, with where the picture goes and a circle from the game's
+ * picture, which shows how much it gets stretched. */
+#define MINI_W 80
+#define MINI_H 48
+static void draw_mini(int x0, int y0, ScreenSize size, bool on)
+{
+	box((Rect){ x0 - 1, y0 - 1, MINI_W + 2, MINI_H + 2 }, C_BLACK, on ? C_LINE_ON : C_LINE);
+	int gx, gy, gw, gh;
+	graphics_screen_rect(size, &gx, &gy, &gw, &gh);
+	fill(x0 + gx / 5, y0 + gy / 5, (gw + 4) / 5, (gh + 4) / 5, on ? C_KEY_ON : C_KEY);
+	/* A circle as tall as 6/10 of the game's picture, through the same scaling. */
+	int sw = graphics_width(), sh = graphics_height();
+	float r = sh * 0.3f, rx = r * gw / sw / 5, ry = r * gh / sh / 5;
+	float cx = x0 + (gx + gw / 2.0f) / 5, cy = y0 + (gy + gh / 2.0f) / 5;
+	for (int y = (int)(cy - ry) - 1; y <= (int)(cy + ry) + 1; y++)
+		for (int x = (int)(cx - rx) - 1; x <= (int)(cx + rx) + 1; x++)
+		{
+			float dx = (x + 0.5f - cx) / rx, dy = (y + 0.5f - cy) / ry;
+			if (dx * dx + dy * dy <= 1.0f) px(x, y, on ? C_ACCENT : C_DIM);
+		}
+}
+
+static void draw_screen_panel(void)
+{
+	ScreenSize now = controls_screen_size();
+	fill(0, 0, W, H, C_BG);
+	fill(0, 0, W, HEAD_H + 1, C_BAR);
+	text(F_MEDIUM, 10, 2 + (23 - font_up[F_MEDIUM]) / 2, "Top screen size", C_WHITE);
+	box(close_rect, C_RED, C_WHITE);
+	for (int i = -5; i <= 5; i++)
+		for (int t = 0; t < 2; t++)
+		{
+			px(close_rect.x + 14 + i + t, close_rect.y + 11 + i, C_WHITE);
+			px(close_rect.x + 14 + i + t, close_rect.y + 11 - i, C_WHITE);
+		}
+
+	for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
+	{
+		Rect r = size_rect[z];
+		bool on = z == (int)now;
+		box(r, on ? C_KEY_ON : C_KEY, on ? C_LINE_ON : C_LINE);
+		draw_mini(r.x + (r.w - MINI_W) / 2, r.y + 10, z, on);
+		text_mid(F_LARGE, (Rect){ r.x, r.y + 66, r.w, 20 }, size_name[z], on ? C_WHITE : C_TEXT);
+		for (int l = 0; l < 2; l++) text_mid(F_SMALL, (Rect){ r.x, r.y + 92 + l * 15, r.w, 12 }, size_text[z][l], on ? C_WHITE : C_DIM);
+	}
+
+	int fx, fy, fw, fh, sx, sy, sw, sh;
+	graphics_screen_rect(SCREEN_FIT, &fx, &fy, &fw, &fh);
+	graphics_screen_rect(SCREEN_STRETCH, &sx, &sy, &sw, &sh);
+	char info[96];
+	if (fw == sw && fh == sh) snprintf(info, sizeof(info), "This game's picture already fills the screen.");
+	else snprintf(info, sizeof(info), "Game picture %dx%d, top screen 400x240", graphics_width(), graphics_height());
+	text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
+
+	fill(0, FOOT_Y, W, H - FOOT_Y, C_BAR);
+	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, "Tap a size: the top screen shows it right away", C_DIM);
+}
+
+/* Returns false when the panel should close. */
+static bool on_screen_tap(int x, int y)
+{
+	if (inside(close_rect, x, y)) return false;
+	for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
+		if (inside(size_rect[z], x, y) && z != (int)controls_screen_size())
+		{
+			controls_set_screen_size(z);
+			changed = true;
+			graphics_reshow();
+		}
+	return true;
+}
+
 /* ---------------------------------------------------------------- panel */
 
 /* The bottom screen's memory runs up each column, from the left. */
@@ -547,7 +630,9 @@ static void show(u16* fb)
 	GSPGPU_FlushDataCache(fb, W * H * sizeof(u16));
 }
 
-static void run_panel(void)
+typedef enum { P_CONTROLS, P_SCREEN } Panel;
+
+static void run_panel(Panel which)
 {
 	worker_wait();   /* aptMainLoop below may hand the GPU to the HOME Menu */
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
@@ -557,7 +642,7 @@ static void run_panel(void)
 	canvas = linearAlloc(size);
 	if (!saved || !canvas || !text_open())
 	{
-		log_printf("Not enough memory to open the controls screen\n");
+		log_printf("Not enough memory to open the %s screen\n", which == P_SCREEN ? "screen size" : "controls");
 		goto out;
 	}
 
@@ -573,8 +658,12 @@ static void run_panel(void)
 	{
 		if (redraw)
 		{
-			draw_main(dialog == D_TARGET || dialog == D_CONFLICT ? target : -1);
-			draw_dialog();
+			if (which == P_SCREEN) draw_screen_panel();
+			else
+			{
+				draw_main(dialog == D_TARGET || dialog == D_CONFLICT ? target : -1);
+				draw_dialog();
+			}
 			show(fb);
 			redraw = false;
 		}
@@ -584,7 +673,7 @@ static void run_panel(void)
 		u32 now = buttons_held(), pressed = now & ~held;
 		held = now;
 		for (int b = 0; b < BTN_COUNT; b++)
-			if (pressed & BIT(b)) { on_button(b); redraw = true; break; }
+			if ((pressed & BIT(b)) && which == P_CONTROLS) { on_button(b); redraw = true; break; }
 
 		touchPosition t;
 		hidTouchRead(&t);
@@ -593,7 +682,7 @@ static void run_panel(void)
 		touching = touch;
 		if (!tap) continue;
 		redraw = true;
-		if (!on_tap(t.px, t.py)) break;
+		if (!(which == P_SCREEN ? on_screen_tap(t.px, t.py) : on_tap(t.px, t.py))) break;
 	}
 	if (changed) controls_save();
 	controls_ignore_held();
@@ -609,26 +698,32 @@ out:
 	canvas = NULL;
 }
 
-/* ---------------------------------------------------------------- corner button */
+/* ---------------------------------------------------------------- corner buttons */
 
-static const Rect corner = { 236, 3, 81, 30 };
+/* Two buttons, one above the other, right of the loading banner's text. */
+static const Rect corner[2] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 } };
+static const char* const corner_name[2] = { "Controls", "Screen" };
 
 /* Straight to the screen, with the console's font: no memory needed. */
 void ctlpanel_draw_button(void)
 {
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const ConsoleFont* f = &consoleGetDefault()->font;
-	for (int y = corner.y; y < corner.y + corner.h; y++)
-		for (int x = corner.x; x < corner.x + corner.w; x++)
-		{
-			bool edge = y == corner.y || y == corner.y + corner.h - 1 || x == corner.x || x == corner.x + corner.w - 1;
-			fb[x * H + (H - 1 - y)] = edge ? C_LINE_ON : C_KEY_ON;
-		}
-	int x0 = corner.x + (corner.w - 8 * 8) / 2, y0 = corner.y + (corner.h - 8) / 2;
-	for (const char* s = "Controls"; *s; s++, x0 += 8)
-		for (int row = 0; row < 8; row++)
-			for (int col = 0; col < 8; col++)
-				if (f->gfx[8 * (*s - f->asciiOffset) + row] & (0x80 >> col)) fb[(x0 + col) * H + (H - 1 - y0 - row)] = C_WHITE;
+	for (int i = 0; i < 2; i++)
+	{
+		Rect c = corner[i];
+		for (int y = c.y; y < c.y + c.h; y++)
+			for (int x = c.x; x < c.x + c.w; x++)
+			{
+				bool edge = y == c.y || y == c.y + c.h - 1 || x == c.x || x == c.x + c.w - 1;
+				fb[x * H + (H - 1 - y)] = edge ? C_LINE_ON : C_KEY_ON;
+			}
+		int x0 = c.x + (c.w - 8 * (int)strlen(corner_name[i])) / 2, y0 = c.y + (c.h - 8) / 2;
+		for (const char* s = corner_name[i]; *s; s++, x0 += 8)
+			for (int row = 0; row < 8; row++)
+				for (int col = 0; col < 8; col++)
+					if (f->gfx[8 * (*s - f->asciiOffset) + row] & (0x80 >> col)) fb[(x0 + col) * H + (H - 1 - y0 - row)] = C_WHITE;
+	}
 	GSPGPU_FlushDataCache(fb, W * H * sizeof(u16));
 }
 
@@ -640,8 +735,9 @@ bool ctlpanel_update(void)
 	if (!tap) return false;
 	touchPosition t;
 	hidTouchRead(&t);
-	if (!inside(corner, t.px, t.py)) return false;
-	run_panel();
+	if (inside(corner[0], t.px, t.py)) run_panel(P_CONTROLS);
+	else if (inside(corner[1], t.px, t.py)) run_panel(P_SCREEN);
+	else return false;
 	was_touching = true;
 	return true;
 }

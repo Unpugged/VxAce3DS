@@ -167,7 +167,7 @@ void loadscreen_start(void)
 	log_flush();
 	consoleSelect(&banner);
 	printf("\x1b[2J");
-	/* Short lines: the controls button is on the right. */
+	/* Short lines: the Controls and Screen buttons are on the right. */
 	printf(" Loading all the files into\n");
 	printf(" memory. This will take a\n");
 	printf(" while, go grab a snack or\n");
@@ -223,8 +223,9 @@ void loadscreen_frame(double script_ms)
 	if (took < 1000) took = 1000;
 	draw(took);
 	fill(banner.frameBuffer, 0, 0, 232, TEXT_Y, COL_BG);
-	text(banner.frameBuffer, 0, 8, " Tap Controls to choose what", COL_TEXT);
-	text(banner.frameBuffer, 0, 18, " each button does.", COL_TEXT);
+	text(banner.frameBuffer, 0, 4, " Tap Controls to choose what", COL_TEXT);
+	text(banner.frameBuffer, 0, 14, " each button does, or Screen", COL_TEXT);
+	text(banner.frameBuffer, 0, 24, " to fill the top screen.", COL_TEXT);
 	GSPGPU_FlushDataCache(banner.frameBuffer, 320 * 240 * sizeof(u16));
 	log_printf("Loading took %.1f s\n", took / 1000.0);
 #ifdef HAVE_MRUBY

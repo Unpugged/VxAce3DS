@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "controls.h"
 #include "ctlpanel.h"
 #include "loadscreen.h"
 #include "jit.h"
@@ -651,16 +652,30 @@ static void game_image(C3D_Tex* tex, Tex3DS_SubTexture* sub, C2D_Image* img)
 	img->subtex = sub;
 }
 
-/* Where the game's screen lands on the top screen: scaled to fit, centred. */
-static void game_rect(C2D_DrawParams* p)
+/* Where the game's screen lands on the top screen, centred: scaled to fit, stretched to fill, or half
+ * way between (controls_screen_size). Whole pixels, so the picture isn't blurred by a half-pixel shift. */
+void graphics_screen_rect(int size, int* x, int* y, int* w, int* h)
 {
 	float scale = (float)TOP_W / screen_w;
 	if ((float)TOP_H / screen_h < scale) scale = (float)TOP_H / screen_h;
+	float fw = screen_w * scale, fh = screen_h * scale;
+	if (size == SCREEN_STRETCH) { fw = TOP_W; fh = TOP_H; }
+	else if (size == SCREEN_WIDER) { fw = (fw + TOP_W) / 2; fh = (fh + TOP_H) / 2; }
+	*w = (int)(fw + 0.5f);
+	*h = (int)(fh + 0.5f);
+	*x = (TOP_W - *w) / 2;
+	*y = (TOP_H - *h) / 2;
+}
+
+static void game_rect(C2D_DrawParams* p)
+{
+	int x, y, w, h;
+	graphics_screen_rect(controls_screen_size(), &x, &y, &w, &h);
 	memset(p, 0, sizeof(*p));
-	p->pos.w = screen_w * scale;
-	p->pos.h = screen_h * scale;
-	p->pos.x = (TOP_W - p->pos.w) / 2;
-	p->pos.y = (TOP_H - p->pos.h) / 2;
+	p->pos.x = x;
+	p->pos.y = y;
+	p->pos.w = w;
+	p->pos.h = h;
 	p->depth = 0.5f;
 }
 
@@ -749,6 +764,17 @@ static void draw_frame(void* arg)
 	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
 	C3D_FrameEnd(0);
 	job.ticks = svcGetSystemTick() - t;
+}
+
+/* Shows the last frame again (after the screen size changed while the game is paused). */
+void graphics_reshow(void)
+{
+	worker_wait();
+	if (!job.base) return;
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	current_blend = -1;
+	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
+	C3D_FrameEnd(0);
 }
 
 /* Sends off the frame begin_frame started. */

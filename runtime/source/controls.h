@@ -57,6 +57,18 @@ bool controls_save(void);
 ControlMode controls_mode(void);
 void controls_set_mode(ControlMode mode);
 
+/* How the game's picture fills the 400x240 top screen. Kept in the same file as the buttons. */
+typedef enum
+{
+	SCREEN_FIT,       /* keeps its shape: black bars where it doesn't fill the screen */
+	SCREEN_WIDER,     /* half way between fit and stretch: thinner bars, a little stretched */
+	SCREEN_STRETCH,   /* fills the whole screen */
+	SCREEN_SIZE_COUNT
+} ScreenSize;
+
+ScreenSize controls_screen_size(void);
+void controls_set_screen_size(ScreenSize size);
+
 /* Targets of a mode (keys or Xbox inputs) and the buttons mapped to them. */
 int controls_target_count(ControlMode mode);
 const char* controls_target_name(ControlMode mode, int target);
