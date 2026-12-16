@@ -68,6 +68,9 @@ typedef enum
 
 ScreenSize controls_screen_size(void);
 void controls_set_screen_size(ScreenSize size);
+/* Sharp top screen: drawn 800 pixels wide instead of 400 (see graphics_set_sharp). Off by default. */
+bool controls_sharp(void);
+void controls_set_sharp(bool on);
 
 /* Targets of a mode (keys or Xbox inputs) and the buttons mapped to them. */
 int controls_target_count(ControlMode mode);

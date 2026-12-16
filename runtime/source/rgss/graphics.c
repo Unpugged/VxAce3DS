@@ -1,6 +1,6 @@
 /*
  * Renderer. The scene is drawn at the game's own resolution into an off-screen texture
- * (game_tex), which is then scaled onto the 400x240 top screen. Freeze/transition keep a
+ * (game_tex), which is then scaled onto the 400x240 top screen (800x240 in sharp mode). Freeze/transition keep a
  * copy (frozen_tex) and crossfade from it.
  *
  * Drawing is split between two CPU cores. The main one walks the game's sprites and tilemaps and
@@ -35,6 +35,7 @@
 #define BLACK C2D_Color32(0, 0, 0, 0xFF)
 
 static C3D_RenderTarget* top;
+static int top_k = 1;   /* 2 in sharp mode: the top target is 800 wide, its pixels half as wide */
 static C3D_Tex game_tex, frozen_tex;
 static C3D_RenderTarget* game_target;
 static int tex_w, tex_h;
@@ -138,8 +139,10 @@ bool graphics_init(void)
 	if (!C3D_Init(GPU_COMMAND_BYTES)) { log_printf("C3D_Init failed\n"); return false; }
 	if (!C2D_Init(16384)) { log_printf("C2D_Init failed\n"); return false; }
 	C2D_Prepare();
+	if (controls_sharp() && graphics_sharp_ok()) { gfxSetWide(true); top_k = 2; }
 	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	if (!top) { log_printf("Couldn't create the top-screen target\n"); return false; }
+	if (top_k == 2) log_printf("Top screen: 800x240 (sharp)\n");
 	if (!C3D_TexInit(&missing_tex, 8, 8, GPU_RGBA8)) { log_printf("No memory for the missing-texture texture\n"); return false; }
 	/* RGBA8 texels are stored as 0xRRGGBBAA words; a solid colour needs no swizzling. */
 	u32* texels = (u32*)missing_tex.data;
@@ -175,14 +178,15 @@ static void draw_notice(void)
 	u64 left = notice_ms - shown;
 	float a = left < 1000 ? left / 1000.0f : 1.0f;
 
+	/* In 400-wide units; sharp mode doubles everything across. */
 	const float scale = 0.5f, pad = 6;
 	float w, h;
-	C2D_TextGetDimensions(&notice_text, scale, scale, &w, &h);
-	float bw = w + pad * 2, bh = h + pad * 2;
-	float bx = (TOP_W - bw) / 2, by = TOP_H - bh - 8;
+	C2D_TextGetDimensions(&notice_text, scale * top_k, scale, &w, &h);
+	float bw = w + pad * 2 * top_k, bh = h + pad * 2;
+	float bx = (TOP_W * top_k - bw) / 2, by = TOP_H - bh - 8;
 	gpu_blend(0);
 	C2D_DrawRectSolid(bx, by, 0.9f, bw, bh, C2D_Color32(0, 0, 0, (u8)(200 * a)));
-	C2D_DrawText(&notice_text, C2D_WithColor | C2D_AlignCenter, TOP_W / 2.0f, by + pad, 1.0f, scale, scale,
+	C2D_DrawText(&notice_text, C2D_WithColor | C2D_AlignCenter, TOP_W * top_k / 2.0f, by + pad, 1.0f, scale * top_k, scale,
 	             C2D_Color32(0xFF, 0xE0, 0x60, (u8)(255 * a)));
 }
 
@@ -672,9 +676,9 @@ static void game_rect(C2D_DrawParams* p)
 	int x, y, w, h;
 	graphics_screen_rect(controls_screen_size(), &x, &y, &w, &h);
 	memset(p, 0, sizeof(*p));
-	p->pos.x = x;
+	p->pos.x = x * top_k;
 	p->pos.y = y;
-	p->pos.w = w;
+	p->pos.w = w * top_k;
 	p->pos.h = h;
 	p->depth = 0.5f;
 }
@@ -775,6 +779,45 @@ void graphics_reshow(void)
 	current_blend = -1;
 	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
 	C3D_FrameEnd(0);
+}
+
+/* Old 2DS consoles can't show the 800-pixel mode (libctru's gfxSetWide). */
+bool graphics_sharp_ok(void)
+{
+	static int ok = -1;
+	if (ok < 0)
+	{
+		u8 model = 0;
+		ok = 1;
+		if (R_SUCCEEDED(cfguInit()))
+		{
+			if (R_SUCCEEDED(CFGU_GetSystemModel(&model)) && model == CFG_MODEL_2DS) ok = 0;
+			cfguExit();
+		}
+		if (!ok) log_printf("Original 2DS: no sharp (800-pixel) top screen\n");
+	}
+	return ok;
+}
+
+/* Remakes the top-screen target in the other mode. Call between frames (the screen panel does). */
+bool graphics_set_sharp(bool on)
+{
+	if (on && !graphics_sharp_ok()) on = false;
+	if (on == (top_k == 2)) return on;
+	worker_wait();
+	C3D_RenderTargetDelete(top);
+	gfxSetWide(on);
+	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+	if (!top && on)
+	{
+		log_printf("Couldn't make the 800x240 top-screen target; staying at 400x240\n");
+		gfxSetWide(on = false);
+		top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+	}
+	if (!top) { log_printf("Couldn't remake the top-screen target\n"); svcBreak(USERBREAK_PANIC); }
+	top_k = on ? 2 : 1;
+	log_printf("Top screen: %s\n", on ? "800x240 (sharp)" : "400x240");
+	return on;
 }
 
 /* Sends off the frame begin_frame started. */

@@ -542,6 +542,7 @@ static bool on_tap(int x, int y)
 /* ---------------------------------------------------------------- screen panel */
 
 static const Rect size_rect[SCREEN_SIZE_COUNT] = { { 6, 36, 100, 130 }, { 110, 36, 100, 130 }, { 214, 36, 100, 130 } };
+static const Rect sharp_rect = { 6, 172, 150, 34 };
 static const char* const size_name[SCREEN_SIZE_COUNT] = { "Fit", "Wider", "Stretch" };
 static const char* const size_text[SCREEN_SIZE_COUNT][2] =
 {
@@ -594,22 +595,38 @@ static void draw_screen_panel(void)
 		for (int l = 0; l < 2; l++) text_mid(F_SMALL, (Rect){ r.x, r.y + 92 + l * 15, r.w, 12 }, size_text[z][l], on ? C_WHITE : C_DIM);
 	}
 
+	/* Sharp: the top screen's 800-pixel mode, a switch. */
+	bool ok = graphics_sharp_ok(), sharp = ok && controls_sharp();
+	Rect r = sharp_rect;
+	box(r, sharp ? C_KEY_ON : C_KEY, sharp ? C_LINE_ON : C_LINE);
+	text_mid(F_MEDIUM, (Rect){ r.x, r.y + 3, r.w, 15 }, !ok ? "Sharp: not here" : sharp ? "Sharp: On" : "Sharp: Off",
+	         !ok ? C_DIM : sharp ? C_WHITE : C_TEXT);
+	text_mid(F_SMALL, (Rect){ r.x, r.y + 20, r.w, 12 }, ok ? "800 pixels across, not 400" : "Not on the original 2DS",
+	         sharp ? C_WHITE : C_DIM);
+
 	int fx, fy, fw, fh, sx, sy, sw, sh;
 	graphics_screen_rect(SCREEN_FIT, &fx, &fy, &fw, &fh);
 	graphics_screen_rect(SCREEN_STRETCH, &sx, &sy, &sw, &sh);
-	char info[96];
-	if (fw == sw && fh == sh) snprintf(info, sizeof(info), "This game's picture already fills the screen.");
-	else snprintf(info, sizeof(info), "Game picture %dx%d, top screen 400x240", graphics_width(), graphics_height());
-	text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
+	char info[2][64];
+	if (fw == sw && fh == sh) snprintf(info[0], sizeof(info[0]), "Picture fills the screen");
+	else snprintf(info[0], sizeof(info[0]), "Game picture %dx%d", graphics_width(), graphics_height());
+	snprintf(info[1], sizeof(info[1]), "Top screen %dx240", sharp ? 800 : 400);
+	for (int l = 0; l < 2; l++) text_mid(F_SMALL, (Rect){ 160, r.y + 4 + l * 15, W - 164, 12 }, info[l], C_DIM);
 
 	fill(0, FOOT_Y, W, H - FOOT_Y, C_BAR);
-	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, "Tap a size: the top screen shows it right away", C_DIM);
+	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, "Tap a size or Sharp: the top screen shows it right away", C_DIM);
 }
 
 /* Returns false when the panel should close. */
 static bool on_screen_tap(int x, int y)
 {
 	if (inside(close_rect, x, y)) return false;
+	if (inside(sharp_rect, x, y) && graphics_sharp_ok())
+	{
+		controls_set_sharp(graphics_set_sharp(!controls_sharp()));
+		changed = true;
+		graphics_reshow();
+	}
 	for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
 		if (inside(size_rect[z], x, y) && z != (int)controls_screen_size())
 		{

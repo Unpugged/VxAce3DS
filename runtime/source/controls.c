@@ -215,6 +215,10 @@ static ScreenSize screen_size = SCREEN_FIT;
 ScreenSize controls_screen_size(void) { return screen_size; }
 void controls_set_screen_size(ScreenSize size) { if (size < SCREEN_SIZE_COUNT) screen_size = size; }
 
+static bool sharp;
+bool controls_sharp(void) { return sharp; }
+void controls_set_sharp(bool on) { sharp = on; }
+
 static u32 parse_set(char* s)
 {
 	u32 set = 0;
@@ -254,6 +258,7 @@ static bool load(void)
 				if (strcasecmp(line, "mode") == 0 && strcasecmp(eq + 1, mode_ids[m]) == 0) mode = m;
 			for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
 				if (strcasecmp(line, "screen") == 0 && strcasecmp(eq + 1, screen_ids[z]) == 0) screen_size = z;
+			if (strcasecmp(line, "sharp") == 0) sharp = strcasecmp(eq + 1, "on") == 0;
 			continue;
 		}
 		for (int t = 0; t < controls_target_count(section); t++)
@@ -270,6 +275,7 @@ bool controls_save(void)
 	if (!f) { log_printf("Couldn't save the controls to %s\n", ini_path); return false; }
 	fprintf(f, "mode=%s\n", mode_ids[mode]);
 	fprintf(f, "screen=%s\n", screen_ids[screen_size]);
+	fprintf(f, "sharp=%s\n", sharp ? "on" : "off");
 	for (int m = 0; m < CTL_MODE_COUNT; m++)
 	{
 		fprintf(f, "\n[%s]\n", mode_ids[m]);
@@ -297,8 +303,8 @@ void controls_init(void)
 	snprintf(ini_path, sizeof(ini_path), CONTROLS_DIR "/%016llX.ini", tid);
 	for (int m = 0; m < CTL_MODE_COUNT; m++) controls_reset(m);
 	bool saved = load();
-	log_printf("Controls: %s, %s; screen: %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
-	           screen_ids[screen_size]);
+	log_printf("Controls: %s, %s; screen: %s%s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
+	           screen_ids[screen_size], sharp ? ", sharp" : "");
 }
 
 /* ---------------------------------------------------------------- each frame */

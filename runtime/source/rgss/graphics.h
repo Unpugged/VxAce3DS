@@ -30,6 +30,10 @@ void graphics_resize_screen(int width, int height);
 void graphics_screen_rect(int size, int* x, int* y, int* w, int* h);
 /* Presents the last frame again, e.g. after the screen size changed while the game is paused. */
 void graphics_reshow(void);
+/* The top screen's 800-pixel mode: twice the columns, so a picture shrunk to fit keeps more of its
+ * detail. Not on the original 2DS (graphics_sharp_ok). Returns whether it is now on. */
+bool graphics_set_sharp(bool on);
+bool graphics_sharp_ok(void);
 int graphics_brightness(void);
 void graphics_set_brightness(int value);
 

@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Sharp option in the Screen panel: the top screen is drawn 800 pixels across instead of 400, so a
+  picture shrunk to fit keeps twice the detail across. Off by default; not on the original 2DS. Azahar
+  shows only the left half of an 800-pixel screen, so it can only be judged on a 3DS.
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
   files play.
