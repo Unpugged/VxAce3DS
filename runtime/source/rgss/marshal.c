@@ -24,6 +24,7 @@
 #include <mruby/variable.h>
 
 #include "heap.h"
+#include "log.h"
 #include "prof.h"
 #include "rgss/binding.h"
 
@@ -119,9 +120,12 @@ typedef struct
 	bool plain_alloc;    /* allocate is the built-in one and makes a plain object: skip the call */
 } ClassEntry;
 
+static bool ran_short;   /* the last error was running out of data (see load_io) */
+
 static void short_data(Loader* L)
 {
 	mrb_state* mrb = L->mrb;
+	ran_short = true;
 	mrb_raise(mrb, E_ARGUMENT_ERROR, "marshal data too short");
 }
 
@@ -851,6 +855,85 @@ static mrb_value m_lazy_size(mrb_state* mrb, mrb_value self)
 /* Marshal.load(string_or_io, proc = nil). From an IO, the rest of the stream is read and the
  * position is put back right after the object, so several objects can be read in a row
  * (VX Ace save files hold a header and then the contents). */
+typedef struct
+{
+	const uint8_t* buf;
+	size_t n, used;
+} ScanArgs;
+
+/* Finds where the object starting at buf ends, without building it (skip_object). */
+static mrb_value scan_body(mrb_state* mrb, void* ud)
+{
+	ScanArgs* a = ud;
+	Loader L = { mrb, a->buf, a->buf, a->buf + a->n, mrb_nil_value(), NULL, NULL };
+	mrb_value holder;
+	L.syms = scratch_new(mrb, &holder);
+	if (a->n < 2) short_data(&L);
+	L.p += 2;
+	skip_object(&L);
+	a->used = (size_t)(L.p - L.start);
+	return mrb_nil_value();
+}
+
+/* Marshal.load(file): reads only the object at the file's position, then leaves the file just after
+ * it. Save screens load the small header at the start of each save, several times per screen;
+ * reading the whole save each time (PnC: 6-7 MB) froze the load screen on a 3DS. The file is read
+ * in pieces growing 4 times, each scanned for the object's end without building anything, and the
+ * object is then built once. A save screen reads the same headers again and again, so the size each
+ * took last time (by path and position) is what the next read asks for first. */
+static struct { char path[96]; mrb_int pos; size_t used; } io_hint[8];
+static int io_hint_next;
+
+static mrb_value load_io(mrb_state* mrb, mrb_value src, mrb_int pos)
+{
+	u64 t0 = osGetTime();
+	mrb_value path = mrb_respond_to(mrb, src, mrb_intern_lit(mrb, "path")) ? mrb_funcall(mrb, src, "path", 0) : mrb_nil_value();
+	const char* p = mrb_string_p(path) && RSTRING_LEN(path) < 96 ? mrb_str_to_cstr(mrb, path) : NULL;
+	int hint = -1;
+	for (int i = 0; p && i < 8; i++)
+		if (io_hint[i].used && io_hint[i].pos == pos && strcmp(io_hint[i].path, p) == 0) hint = i;
+	mrb_int want = hint >= 0 ? (mrb_int)io_hint[hint].used : 64 * 1024;
+	mrb_value buf = mrb_str_new_capa(mrb, want);
+	int ai = mrb_gc_arena_save(mrb);
+
+	size_t used = 0;
+	for (;;)
+	{
+		mrb_int ask = want - RSTRING_LEN(buf);
+		mrb_value more = mrb_funcall(mrb, src, "read", 1, mrb_int_value(mrb, ask));
+		bool eof = !mrb_string_p(more) || RSTRING_LEN(more) < ask;
+		if (mrb_string_p(more)) mrb_str_cat_str(mrb, buf, more);
+		mrb_gc_arena_restore(mrb, ai);
+		if (RSTRING_LEN(buf) == 0) mrb_raise(mrb, mrb_class_get(mrb, "EOFError"), "end of file reached");
+
+		ScanArgs a = { (const uint8_t*)RSTRING_PTR(buf), (size_t)RSTRING_LEN(buf), 0 };
+		mrb_bool failed;
+		ran_short = false;
+		mrb_protect_error(mrb, scan_body, &a, &failed);
+		mrb_gc_arena_restore(mrb, ai);
+		if (!failed) { used = a.used; break; }
+		if (!ran_short || eof) break;   /* bad data: the load below says what is wrong */
+		want *= 4;
+	}
+
+	size_t n = used ? used : (size_t)RSTRING_LEN(buf), got;
+	uint64_t pt = prof_enter();
+	mrb_value v = marshal_load_bytes(mrb, (const uint8_t*)RSTRING_PTR(buf), n, &got);
+	prof_leave(PROF_MARSHAL_LOAD, pt, NULL);
+	mrb_funcall(mrb, src, "pos=", 1, mrb_int_value(mrb, pos + (mrb_int)got));
+	if (p)
+	{
+		int i = hint >= 0 ? hint : io_hint_next++ % 8;
+		snprintf(io_hint[i].path, sizeof(io_hint[i].path), "%s", p);
+		io_hint[i].pos = pos;
+		io_hint[i].used = got;
+	}
+	u64 ms = osGetTime() - t0;
+	if (ms >= 200)
+		log_printf("Marshal.load from a file: %ld KB read for %ld KB, %llu ms\n", (long)(RSTRING_LEN(buf) / 1024), (long)(got / 1024), ms);
+	return v;
+}
+
 static mrb_value m_load(mrb_state* mrb, mrb_value self)
 {
 	mrb_value src, proc = mrb_nil_value();
@@ -868,6 +951,7 @@ static mrb_value m_load(mrb_state* mrb, mrb_value self)
 	if (!mrb_respond_to(mrb, src, mrb_intern_lit(mrb, "read")))
 		mrb_raise(mrb, E_TYPE_ERROR, "instance of IO needed");
 	mrb_value pos = mrb_respond_to(mrb, src, mrb_intern_lit(mrb, "pos")) ? mrb_funcall(mrb, src, "pos", 0) : mrb_nil_value();
+	if (mrb_integer_p(pos) && mrb_respond_to(mrb, src, mrb_intern_lit(mrb, "pos="))) return load_io(mrb, src, mrb_integer(pos));
 	mrb_value data = mrb_funcall(mrb, src, "read", 0);
 	if (!mrb_string_p(data) || RSTRING_LEN(data) == 0) mrb_raise(mrb, mrb_class_get(mrb, "EOFError"), "end of file reached");
 	size_t used;

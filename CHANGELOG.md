@@ -23,6 +23,8 @@ Princess & Conquest (branch `pnc`, reaches its title screen and a new game in th
 - `String#crypt`, the DES crypt(3) of Ruby 1.9, with the same results as on the PC.
 - Files a script opens for appending stay open: logging every frame no longer costs several SD card
   operations a frame.
+- `Marshal.load(file)` reads only the object at the file's position (scanned for its end, then built once),
+  not the rest of the file: a save screen reading headers no longer reads every whole save each time.
 - `Bitmap#fill_rect` writes whole words, about 3 times faster for a full-screen fill.
 - Test hook: `sd:/rpgcia/vxace3ds/autoinput.txt` presses buttons at given times (emulator runs).
 - `runtime/tools/run_cia.ps1` stops only the Azahar it started and leaves Azahar's settings alone, so it can run
