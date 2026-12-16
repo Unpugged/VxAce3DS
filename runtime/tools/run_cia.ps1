@@ -40,7 +40,9 @@ public static class AzWinVxRun {
         return best;
     }
     // Shows the window off-screen without activating it, and saves a picture of it alone (PrintWindow, flag 3).
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     public static bool Shot(int pid, string path) {
+        SetProcessDPIAware();   // window sizes in real pixels, as Azahar draws them (else shots are cut off with display scaling)
         IntPtr h = MainWin(pid);
         if (h == IntPtr.Zero) return false;
         SetWindowPos(h, new IntPtr(1), 0, 0, 820, 1060, 0x0010 | 0x0040);   // HWND_BOTTOM, NOACTIVATE|SHOWWINDOW: behind every other window
