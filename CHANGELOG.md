@@ -8,6 +8,26 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 - Sharp option in the Screen panel: the top screen is drawn 800 pixels across instead of 400, so a
   picture shrunk to fit keeps twice the detail across. Off by default; not on the original 2DS. Azahar
   shows only the left half of an 800-pixel screen, so it can only be judged on a 3DS.
+- Branch `wide-top` also has the Princess & Conquest fixes below (merged from `pnc`).
+
+Princess & Conquest (branch `pnc`, reaches its title screen and a new game in the emulator; not tested on hardware):
+
+- Methods with up to 1023 local variables compile (mruby allowed 255).
+- Methods whose jumps don't fit mruby's 16-bit offsets (a `case` thousands of lines long) are compiled
+  again with a new 24-bit jump instruction, OP_JMPW. Only those methods use it.
+- `break`/`next` in a `while` loop past the first 32 KB of a method compile.
+- A data file over 4 MB keeps its common event lists on disk until each one is used (PnC's
+  CommonEvents.rvdata2: 18 MB, 523,000 commands). The game still sees normal arrays.
+- A screen too big for a 32-bit frame texture in VRAM (800x608) uses a 16-bit one instead.
+- `Dir.entries` and `Dir.open` of a path starting with `./` no longer cut letters off the names.
+- `String#crypt`, the DES crypt(3) of Ruby 1.9, with the same results as on the PC.
+- Files a script opens for appending stay open: logging every frame no longer costs several SD card
+  operations a frame.
+- `Bitmap#fill_rect` writes whole words, about 3 times faster for a full-screen fill.
+- Test hook: `sd:/rpgcia/vxace3ds/autoinput.txt` presses buttons at given times (emulator runs).
+- `runtime/tools/run_cia.ps1` stops only the Azahar it started and leaves Azahar's settings alone, so it can run
+  next to other emulator runs; it can take screenshots of the Azahar window.
+
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
   files play.

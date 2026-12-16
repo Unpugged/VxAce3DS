@@ -35,6 +35,16 @@ Regenerate the file after changing anything in `mruby/`: `git diff > ../mruby-lo
 
 What it changes, besides the `command.rb` fix above:
 
+- `include/mruby/proc.h`: an env's stack length has 10 bits instead of 8 and the block index 5 instead of 7
+  (it is 1..16), so a method can have up to 1023 local variables, as in mruby 3. `codegen.c` allows 0x3ff.
+- `include/mruby/ops.h`, `mrbgems/mruby-compiler/include/mrc_ops.h`, `src/vm.c`, both `codedump.c`: a new
+  instruction at the end of the table, `OP_JMPW` (a 24-bit signed jump), so existing opcode numbers don't change.
+- `mrbgems/mruby-compiler/src/codegen.c`, long jumps: when a jump doesn't fit OP_JMP's 16 bits, `generate_code`
+  compiles everything again with that scope (found by the order scopes are created in) using OP_JMPW, and
+  conditional jumps as the opposite test hopping over an OP_JMPW. OP_JMPUW and the optional-argument jump table
+  (OP_ENTER skips 3 bytes per entry) keep the short form. Prism's local variable lists are no longer freed after
+  their first use, so the second pass sees them. The end of a chain of pending jumps is stored as 0, not as the
+  offset back to address 0, which didn't fit once a method was past 32 KB (any `break` in a `while` there).
 - `mrbgems/mruby-compiler/src/mruby_compat.c`: a compiled-bytecode cache on the SD card, keyed by a hash of the
   source (`mrb_compat_set_cache_dir`), with a size cap and hit/miss/time counters (`mrb_compat_cache_stats`,
   `mrb_compat_set_clock`). Compile failures are always logged, because eval reduces them to a bare "codegen error".

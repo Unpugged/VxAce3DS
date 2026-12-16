@@ -22,6 +22,7 @@
 #include <mruby/array.h>
 #include <mruby/class.h>
 #include <mruby/data.h>
+#include <mruby/error.h>
 #include <mruby/hash.h>
 #include <mruby/string.h>
 #include <mruby/variable.h>
@@ -83,6 +84,15 @@ static bool resolve_read(const char* path, char* out, size_t size, bool want_dir
 	return want_dir ? is_dir(out) : is_file(out);
 }
 
+/* Where resolve_write would put path, without creating anything. */
+static void write_path(const char* path, char* out, size_t size)
+{
+	char rel[512];
+	clean_rel(path, rel, sizeof(rel));
+	if (device_path(rel)) snprintf(out, size, "%s", rel);
+	else snprintf(out, size, "%s/%s", save_dir, rel);
+}
+
 static void resolve_write(mrb_state* mrb, const char* path, char* out, size_t size)
 {
 	char rel[512];
@@ -139,9 +149,12 @@ static size_t read_chunked(FILE* f, long start, char* dst, size_t want, const ch
 	return got;
 }
 
+static void append_release(const char* real);
+
 /* Reads a whole file into a Ruby string, or nil if it can't be opened. */
 mrb_value rgss_read_file(mrb_state* mrb, const char* path)
 {
+	append_release(path);
 	FILE* f = fopen(path, "rb");
 	if (!f) return mrb_nil_value();
 	fseek(f, 0, SEEK_END);
@@ -163,12 +176,76 @@ typedef struct
 {
 	FILE* fp;
 	bool readable, writable;
+	int append;          /* 1 + its slot in appends[] when fp is shared from there, else 0 */
 } RFile;
+
+/* ---------------------------------------------------------------- files kept open for appending
+ *
+ * Some scripts log with File.open(path, "a") { ... } every frame, often after File.exist? and File.size.
+ * Each of those is several SD card operations, which on a real 3DS take milliseconds to a second each
+ * (more in a big folder). So a file opened for appending stays open: the next File.open(path, "a") gets
+ * the same stream, File.exist?/size are answered from here, and the data goes to the card at most every
+ * 2 seconds and when the game ends. Before the path is read, written another way, renamed or deleted,
+ * the stream is closed, so everything else sees the file as it would be. */
+#define APPEND_MAX 8
+#define APPEND_FLUSH_MS 2000
+typedef struct
+{
+	char real[400];
+	FILE* fp;
+	long size;       /* bytes in the file, written or not */
+	int users;       /* File objects using fp now */
+	u64 used, flushed;
+} AppendFile;
+static AppendFile appends[APPEND_MAX];
+
+static int append_find(const char* real)
+{
+	for (int i = 0; i < APPEND_MAX; i++)
+		if (appends[i].fp && strcmp(appends[i].real, real) == 0) return i;
+	return -1;
+}
+
+static void append_close_slot(int i)
+{
+	if (!appends[i].fp) return;
+	fclose(appends[i].fp);
+	appends[i].fp = NULL;
+	appends[i].users = 0;
+}
+
+/* Closes the kept stream of real, if there is one (its users get a closed stream). */
+static void append_release(const char* real)
+{
+	int i = append_find(real);
+	if (i >= 0) append_close_slot(i);
+}
+
+static void append_close_all(void)
+{
+	for (int i = 0; i < APPEND_MAX; i++) append_close_slot(i);
+}
+
+/* The kept append stream for a game path, or -1. */
+static int append_for_path(const char* path)
+{
+	bool any = false;
+	for (int i = 0; i < APPEND_MAX; i++) if (appends[i].fp) any = true;
+	if (!any) return -1;
+	char real[800];
+	write_path(path, real, sizeof(real));
+	return append_find(real);
+}
+
 
 static void file_free(mrb_state* mrb, void* p)
 {
 	RFile* f = p;
-	if (f && f->fp) fclose(f->fp);
+	if (f && f->fp)
+	{
+		if (f->append) { AppendFile* a = &appends[f->append - 1]; if (a->fp == f->fp) { a->size = ftell(f->fp); a->users--; } }
+		else fclose(f->fp);
+	}
 	free(f);
 }
 
@@ -197,6 +274,26 @@ static mrb_value file_init(mrb_state* mrb, mrb_value self)
 
 	bool write = strchr(m, 'w') || strchr(m, 'a');
 	bool plus = strchr(m, '+') != NULL;
+	bool append_only = strcmp(m, "ab") == 0;
+	if (append_only)
+	{
+		int i = append_for_path(path);
+		if (i >= 0)
+		{
+			AppendFile* a = &appends[i];
+			u64 now = osGetTime();
+			if (now - a->flushed >= APPEND_FLUSH_MS) { fflush(a->fp); a->flushed = now; }
+			a->used = now;
+			a->users++;
+			RFile* f = mrb_calloc(mrb, 1, sizeof(RFile));
+			f->fp = a->fp;
+			f->writable = true;
+			f->append = i + 1;
+			mrb_data_init(self, f, &file_type);
+			mrb_iv_set(mrb, self, mrb_intern_lit(mrb, "@path"), mrb_str_new_cstr(mrb, path));
+			return self;
+		}
+	}
 	if (write) resolve_write(mrb, path, real, sizeof(real));
 	else if (!resolve_read(path, real, sizeof(real), false))
 	{
@@ -206,12 +303,33 @@ static mrb_value file_init(mrb_state* mrb, mrb_value self)
 	else if (plus && strncmp(real, "romfs:", 6) == 0)
 		mrb_raisef(mrb, eacces_class, "Permission denied - %s", path);
 
+	append_release(real);   /* any other access sees what was appended */
 	RFile* f = mrb_calloc(mrb, 1, sizeof(RFile)); /* before fopen, so a raise leaks no FILE */
 	FILE* fp = fopen(real, m);
 	if (!fp) { free(f); raise_errno(mrb, path); }
 	f->fp = fp;
 	f->readable = !write || plus;
 	f->writable = write || plus;
+	if (append_only && strlen(real) < sizeof(appends[0].real))
+	{
+		/* keep it open for the next time: a free slot, else the one used longest ago with no users */
+		int slot = -1;
+		for (int i = 0; i < APPEND_MAX && slot < 0; i++) if (!appends[i].fp) slot = i;
+		for (int i = 0; i < APPEND_MAX && slot < 0; i++)
+			if (!appends[i].users && (slot < 0 || appends[i].used < appends[slot].used)) slot = i;
+		if (slot >= 0)
+		{
+			append_close_slot(slot);
+			AppendFile* a = &appends[slot];
+			snprintf(a->real, sizeof(a->real), "%s", real);
+			a->fp = fp;
+			a->users = 1;
+			a->used = a->flushed = osGetTime();
+			f->append = slot + 1;
+			static bool registered;
+			if (!registered) { atexit(append_close_all); registered = true; }
+		}
+	}
 	mrb_data_init(self, f, &file_type);
 	mrb_iv_set(mrb, self, mrb_intern_lit(mrb, "@path"), mrb_str_new_cstr(mrb, path));
 	return self;
@@ -220,7 +338,16 @@ static mrb_value file_init(mrb_state* mrb, mrb_value self)
 static mrb_value file_close(mrb_state* mrb, mrb_value self)
 {
 	RFile* f = DATA_PTR(self);
-	if (f && f->fp) { fclose(f->fp); f->fp = NULL; }
+	if (f && f->fp)
+	{
+		if (f->append)
+		{
+			AppendFile* a = &appends[f->append - 1];
+			if (a->fp == f->fp) { a->size = ftell(f->fp); a->users--; }   /* stays open */
+		}
+		else fclose(f->fp);
+		f->fp = NULL;
+	}
 	return mrb_nil_value();
 }
 
@@ -375,6 +502,7 @@ static mrb_value f_exist(mrb_state* mrb, mrb_value self)
 {
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
+	if (append_for_path(path) >= 0) return mrb_true_value();
 	char real[800];
 	uint64_t pt = prof_enter();
 	bool r = resolve_read(path, real, sizeof(real), false) || resolve_read(path, real, sizeof(real), true);
@@ -386,6 +514,7 @@ static mrb_value f_file_p(mrb_state* mrb, mrb_value self)
 {
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
+	if (append_for_path(path) >= 0) return mrb_true_value();
 	char real[800];
 	uint64_t pt = prof_enter();
 	bool r = resolve_read(path, real, sizeof(real), false);
@@ -408,6 +537,8 @@ static mrb_value f_size(mrb_state* mrb, mrb_value self)
 {
 	const char* path;
 	mrb_get_args(mrb, "z", &path);
+	int a = append_for_path(path);
+	if (a >= 0) return mrb_int_value(mrb, (mrb_int)(appends[a].users ? ftell(appends[a].fp) : appends[a].size));
 	char real[800];
 	struct stat st;
 	if (!resolve_read(path, real, sizeof(real), false) || stat(real, &st) != 0) { errno = ENOENT; raise_errno(mrb, path); }
@@ -420,6 +551,8 @@ static mrb_value f_mtime(mrb_state* mrb, mrb_value self)
 	mrb_get_args(mrb, "z", &path);
 	char real[800];
 	struct stat st;
+	write_path(path, real, sizeof(real));
+	append_release(real);
 	if (!resolve_read(path, real, sizeof(real), false) || stat(real, &st) != 0) { errno = ENOENT; raise_errno(mrb, path); }
 	/* libctru's stat() leaves timestamps at 0 on the SD card; ask the archive instead.
 	 * (VX Ace picks the newest save by mtime.) */
@@ -448,6 +581,7 @@ static mrb_value f_delete(mrb_state* mrb, mrb_value self)
 		clean_rel(path, rel, sizeof(rel));
 		if (device_path(rel)) snprintf(real, sizeof(real), "%s", rel);
 		else snprintf(real, sizeof(real), "%s/%s", save_dir, rel);
+		append_release(real);
 		rgss_path_invalidate(real);
 		if (strncmp(real, "romfs:", 6) == 0 || remove(real) != 0) raise_errno(mrb, path);
 	}
@@ -459,6 +593,10 @@ static mrb_value f_rename(mrb_state* mrb, mrb_value self)
 	const char *from, *to;
 	mrb_get_args(mrb, "zz", &from, &to);
 	char a[800], b[800];
+	write_path(from, a, sizeof(a));
+	append_release(a);
+	write_path(to, b, sizeof(b));
+	append_release(b);
 	if (!resolve_read(from, a, sizeof(a), false)) { errno = ENOENT; raise_errno(mrb, from); }
 	resolve_write(mrb, to, b, sizeof(b));
 	rgss_path_invalidate(a);
@@ -646,17 +784,25 @@ static mrb_value d_entries(mrb_state* mrb, mrb_value self)
 	uint64_t pt = prof_enter();
 	glob_one(mrb, pattern, out, seen);
 	prof_leave(PROF_DIR_SCAN, pt, path);
-	/* glob_one returns "path/name"; entries wants bare names. */
-	size_t plen = strlen(path) + 1;
+	/* glob_one returns "folder/name"; entries wants bare names. The folder isn't spelled as given
+	 * ("./Patches" comes back as "Patches/..."), so cut at the last slash, not at strlen(path). */
 	for (mrb_int i = 2; i < RARRAY_LEN(out); i++)
 	{
 		mrb_value s = RARRAY_PTR(out)[i];
-		mrb_ary_set(mrb, out, i, mrb_str_substr(mrb, s, (mrb_int)plen, RSTRING_LEN(s) - (mrb_int)plen));
+		const char* p = RSTRING_PTR(s);
+		mrb_int n = RSTRING_LEN(s), cut = 0;
+		for (mrb_int k = 0; k < n; k++) if (p[k] == '/') cut = k + 1;
+		mrb_ary_set(mrb, out, i, mrb_str_substr(mrb, s, cut, n - cut));
 	}
 	return out;
 }
 
 /* ================================================================ load_data / save_data */
+
+/* Data files bigger than this keep their common event lists on disk until they're used. */
+#define LAZY_LOAD_SIZE (4 * 1024 * 1024)
+
+static mrb_value lazy_load_body(mrb_state* mrb, void* ud) { return rgss_marshal_load_lazy(mrb, (const char*)ud); }
 
 static mrb_value k_load_data(mrb_state* mrb, mrb_value self)
 {
@@ -665,7 +811,25 @@ static mrb_value k_load_data(mrb_state* mrb, mrb_value self)
 	char real[800];
 	if (!resolve_read(path, real, sizeof(real), false)) { errno = ENOENT; raise_errno(mrb, path); }
 	u64 t0 = osGetTime();
-	uint64_t pt = prof_enter();
+	uint64_t pt;
+	struct stat st;
+	if (stat(real, &st) == 0 && st.st_size > LAZY_LOAD_SIZE)
+	{
+		/* Too big to unpack whole: common event lists are read when used (marshal.c, lazy lists). */
+		mrb_bool failed;
+		pt = prof_enter();
+		mrb_value v = mrb_protect_error(mrb, lazy_load_body, real, &failed);
+		prof_leave(PROF_UNMARSHAL, pt, path);
+		if (!failed && !mrb_nil_p(v))
+		{
+			log_printf("load_data %s: %ld bytes, lazy lists, %llu ms\n", path, (long)st.st_size, osGetTime() - t0);
+			return v;
+		}
+		if (failed) log_printf("load_data %s: lazy load failed (%s), loading it whole\n", path,
+			RSTRING_PTR(mrb_inspect(mrb, v)));
+		mrb->exc = NULL;
+	}
+	pt = prof_enter();
 	mrb_value data = rgss_read_file(mrb, real);
 	if (mrb_nil_p(data)) raise_errno(mrb, path);
 	prof_leave(PROF_LOAD_READ, pt, path);

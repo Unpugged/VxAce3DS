@@ -291,6 +291,54 @@ index 0540644..50061b8 100644
  
  struct RObject {
    MRB_OBJECT_HEADER;
+diff --git a/include/mruby/ops.h b/include/mruby/ops.h
+index 5ded349..a92eb89 100644
+--- a/include/mruby/ops.h
++++ b/include/mruby/ops.h
+@@ -131,3 +131,4 @@ OPCODE(EXT1,       Z)        /* make 1st operand (a) 16bit */
+ OPCODE(EXT2,       Z)        /* make 2nd operand (b) 16bit */
+ OPCODE(EXT3,       Z)        /* make 1st and 2nd operands 16bit */
+ OPCODE(STOP,       Z)        /* stop VM */
++OPCODE(JMPW,       W)        /* pc+=a (24-bit signed); for methods whose jumps don't fit OP_JMP */
+diff --git a/include/mruby/proc.h b/include/mruby/proc.h
+index cdbd081..c8b6751 100644
+--- a/include/mruby/proc.h
++++ b/include/mruby/proc.h
+@@ -30,17 +30,19 @@ struct REnv {
+   mrb_sym mid;
+ };
+ 
+-/* flags (20bits): 1(module_function):1(visibility break):2(visibility):1(svar):7(bidx):8(stack_len)
++/* flags (20bits): 1(module_function):1(visibility break):2(visibility):1(svar):5(bidx):10(stack_len)
++ * VxAce3DS: stack_len was 8 bits, which capped a method at 255 local variables; bidx (1..16) needs
++ * only 5, so stack_len now has 10 (up to 1023 locals, the limit mruby 3 had).
+  * The bit above the block argument index says whether the heap stack of a
+  * closed env carries the special-variable slot past its locals; it is an
+  * implementation detail of the core, so its accessors live in
+  * mruby/internal.h (MRB_ENV_SVAR_P) rather than here.
+  * The index range is 1..16. See also mrb_env_new(). */
+-#define MRB_ENV_SET_LEN(e,len) ((e)->flags = (((e)->flags & ~0xff)|((unsigned int)(len) & 0xff)))
+-#define MRB_ENV_LEN(e) ((mrb_int)((e)->flags & 0xff))
++#define MRB_ENV_SET_LEN(e,len) ((e)->flags = (((e)->flags & ~0x3ff)|((unsigned int)(len) & 0x3ff)))
++#define MRB_ENV_LEN(e) ((mrb_int)((e)->flags & 0x3ff))
+ #define MRB_ENV_CLOSE(e) ((e)->cxt = NULL)
+ #define MRB_ENV_ONSTACK_P(e) ((e)->cxt != NULL)
+-#define MRB_ENV_BIDX(e) MRB_FLAGS_GET((e)->flags, 8, 7)
++#define MRB_ENV_BIDX(e) MRB_FLAGS_GET((e)->flags, 10, 5)
+ /* MRB_FLAGS_SET() masks to the width, so an index that does not fit is
+    stored truncated rather than reaching the flag above it. That is silent,
+    and this macro is public and was eight bits wide before, so a debug build
+@@ -53,8 +55,8 @@ struct REnv {
+ static inline void
+ mrb_env_set_bidx(struct REnv *e, unsigned int idx)
+ {
+-  mrb_assert(idx < 128);
+-  MRB_FLAGS_SET(e->flags, 8, 7, idx);
++  mrb_assert(idx < 32);
++  MRB_FLAGS_SET(e->flags, 10, 5, idx);
+ }
+ #define MRB_ENV_SET_BIDX(e, idx) mrb_env_set_bidx((e), (unsigned int)(idx))
+ #define MRB_ENV_SET_VISIBILITY(e, vis) MRB_FLAGS_SET((e)->flags, 16, 2, vis)
 diff --git a/lib/mruby/build/command.rb b/lib/mruby/build/command.rb
 index 437fe1a..ba61d3a 100644
 --- a/lib/mruby/build/command.rb
@@ -353,6 +401,24 @@ index 13c9653..6488a17 100644
      mrb_raise(mrb, E_TYPE_ERROR, "compared with non class/module");
    }
  
+diff --git a/mrbgems/mruby-compiler/include/mrc_ccontext.h b/mrbgems/mruby-compiler/include/mrc_ccontext.h
+index 571d05e..4b810eb 100644
+--- a/mrbgems/mruby-compiler/include/mrc_ccontext.h
++++ b/mrbgems/mruby-compiler/include/mrc_ccontext.h
+@@ -54,6 +54,13 @@ typedef struct mrc_ccontext {
+   // For PICOIRB
+   uint16_t scope_sp;
+ 
++  /* VxAce3DS: long jumps. A method whose jumps don't fit OP_JMP's 16 bits is compiled again with
++     OP_JMPW; scopes are identified by the order codegen creates them in (codegen.c, generate_code). */
++  const uint32_t *wide_scopes;  /* serials of the scopes that use OP_JMPW */
++  uint32_t n_wide_scopes;
++  uint32_t scope_serial;        /* scopes created so far in this run */
++  uint32_t jump_overflow;       /* output: serial + 1 of a scope whose jump didn't fit */
++
+ #ifndef MRC_NO_STDIO
+   mrc_pool *pool; // for codedump
+ 
 diff --git a/mrbgems/mruby-compiler/include/mrc_irep.h b/mrbgems/mruby-compiler/include/mrc_irep.h
 index 16438c8..301cf5f 100644
 --- a/mrbgems/mruby-compiler/include/mrc_irep.h
@@ -365,6 +431,15 @@ index 16438c8..301cf5f 100644
  };
  
  struct mrc_irep_catch_handler {
+diff --git a/mrbgems/mruby-compiler/include/mrc_ops.h b/mrbgems/mruby-compiler/include/mrc_ops.h
+index 5ded349..a92eb89 100644
+--- a/mrbgems/mruby-compiler/include/mrc_ops.h
++++ b/mrbgems/mruby-compiler/include/mrc_ops.h
+@@ -131,3 +131,4 @@ OPCODE(EXT1,       Z)        /* make 1st operand (a) 16bit */
+ OPCODE(EXT2,       Z)        /* make 2nd operand (b) 16bit */
+ OPCODE(EXT3,       Z)        /* make 1st and 2nd operands 16bit */
+ OPCODE(STOP,       Z)        /* stop VM */
++OPCODE(JMPW,       W)        /* pc+=a (24-bit signed); for methods whose jumps don't fit OP_JMP */
 diff --git a/mrbgems/mruby-compiler/include/mrc_presym.inc b/mrbgems/mruby-compiler/include/mrc_presym.inc
 index ff95dde..edbb8eb 100644
 --- a/mrbgems/mruby-compiler/include/mrc_presym.inc
@@ -392,11 +467,92 @@ index 61b0cd8..b454602 100644
    if (0 < irep->plen) {
      fprintf(fp, "  %s_pool_%d,", name, n);
    }
+diff --git a/mrbgems/mruby-compiler/src/codedump.c b/mrbgems/mruby-compiler/src/codedump.c
+index 640a597..15b51cf 100644
+--- a/mrbgems/mruby-compiler/src/codedump.c
++++ b/mrbgems/mruby-compiler/src/codedump.c
+@@ -355,6 +355,10 @@ codedump(mrc_ccontext *c, const mrc_irep *irep, FILE *out)
+       i = pc - irep->iseq;
+       fprintf(out, "JMP\t\t%03d\n", (int)i+(int16_t)a);
+       break;
++    CASE(OP_JMPW, W):
++      i = pc - irep->iseq;
++      fprintf(out, "JMPW\t\t%03d\n", (int)i+((int32_t)(a << 8) >> 8));
++      break;
+     CASE(OP_JMPUW, S):
+       i = pc - irep->iseq;
+       fprintf(out, "JMPUW\t\t%03d\n", (int)i+(int16_t)a);
 diff --git a/mrbgems/mruby-compiler/src/codegen.c b/mrbgems/mruby-compiler/src/codegen.c
-index 14e0ebd..b3a3159 100644
+index 14e0ebd..7dd92ef 100644
 --- a/mrbgems/mruby-compiler/src/codegen.c
 +++ b/mrbgems/mruby-compiler/src/codegen.c
-@@ -618,10 +618,14 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
+@@ -245,14 +245,19 @@ typedef struct scope {
+ 
+   int rlev;                     /* recursion levels */
+   uint16_t for_depth;           /* number of for-loop scopes above */
++  uint32_t serial;              /* VxAce3DS: creation order, for the long-jump retry */
++  mrc_bool wide_jumps;          /* VxAce3DS: OP_JMP is emitted as OP_JMPW (see generate_code) */
+ } mrc_codegen_scope;
+ 
+ static void codegen(mrc_codegen_scope *s, mrc_node *tree, int val);
+ 
++/* Frees the scopes and leaves codegen; with record, the message is reported as an error.
++   VxAce3DS: without it nothing is reported, for the long-jump retry (generate_code). */
+ static void
+-codegen_error(mrc_codegen_scope *s, const char *message)
++codegen_unwind(mrc_codegen_scope *s, const char *message, mrc_bool record)
+ {
+   if (!s) return;
++  if (record) {
+   s->c->capture_errors = TRUE;
+ 
+   mrc_diagnostic_list_append(s->c, 0, message, MRC_GENERATOR_ERROR);
+@@ -268,6 +273,7 @@ codegen_error(mrc_codegen_scope *s, const char *message)
+     }
+   }
+ #endif
++  }
+   while (s->prev) {
+     mrc_codegen_scope *tmp = s->prev;
+     if (s->irep) {
+@@ -298,6 +304,25 @@ codegen_error(mrc_codegen_scope *s, const char *message)
+   MRC_THROW(s->c->jmp);
+ }
+ 
++static void
++codegen_error(mrc_codegen_scope *s, const char *message)
++{
++  codegen_unwind(s, message, TRUE);
++}
++
++/* VxAce3DS: a jump in scope s doesn't fit OP_JMP's 16-bit offset (a method of thousands of lines,
++   such as a long case/when). generate_code compiles everything again with OP_JMPW in this scope. */
++#define MAX_WIDE_SCOPES 64
++static void
++jump_overflow(mrc_codegen_scope *s)
++{
++  if (!s->wide_jumps && s->c->n_wide_scopes < MAX_WIDE_SCOPES) {
++    s->c->jump_overflow = s->serial + 1;
++    codegen_unwind(s, NULL, FALSE);
++  }
++  codegen_error(s, "too big jump offset");
++}
++
+ static void*
+ codegen_palloc(mrc_codegen_scope *s, size_t len)
+ {
+@@ -549,6 +574,10 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
+   } else {
+     s->c = c;
+   }
++  s->serial = s->c->scope_serial++;
++  for (uint32_t i = 0; i < s->c->n_wide_scopes; i++) {
++    if (s->c->wide_scopes[i] == s->serial) s->wide_jumps = TRUE;
++  }
+   s->mpool = pool;
+   if (!prev) return s;
+   s->prev = prev;
+@@ -618,10 +647,14 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
    return s;
  }
  
@@ -412,7 +568,228 @@ index 14e0ebd..b3a3159 100644
      return TRUE;
    return FALSE;
  }
-@@ -3974,7 +3978,7 @@ gen_begin(mrc_codegen_scope *s, mrc_node *tree, int val)
+@@ -840,19 +873,42 @@ gen_jmpdst(mrc_codegen_scope *s, uint32_t pc)
+ {
+ 
+   if (pc == JMPLINK_START) {
+-    pc = 0;
++    /* VxAce3DS: the end of a chain of pending jumps is stored as 0 (dispatch stops there). Upstream
++       stored the offset back to address 0, which doesn't fit once a method passes 32 KB. A real
++       link always points backwards, so it is never 0. */
++    gen_S(s, 0);
++    return;
+   }
+   uint32_t pos2 = s->pc+2;
+   int32_t off = pc - pos2;
+ 
+   if (off > INT16_MAX || INT16_MIN > off) {
+-    codegen_error(s, "too big jump offset");
++    jump_overflow(s);
+   }
+   gen_S(s, (uint16_t)off);
+ }
+ 
++/* VxAce3DS: the 24-bit offset of an OP_JMPW */
++static void
++gen_jmpdst_w(mrc_codegen_scope *s, uint32_t pc)
++{
++  if (pc == JMPLINK_START) {
++    gen_B(s, 0); gen_B(s, 0); gen_B(s, 0);   /* the end of a chain, as in gen_jmpdst */
++    return;
++  }
++  int32_t off = (int32_t)(pc - (s->pc+3));
++
++  if (off > 0x7fffff || off < -0x800000) {
++    codegen_error(s, "too big jump offset");
++  }
++  gen_B(s, (uint8_t)(off>>16));
++  gen_B(s, (uint8_t)(off>>8));
++  gen_B(s, (uint8_t)off);
++}
++
++/* always the 3-byte form, for the optional-argument jump table (OP_ENTER skips 3 bytes per entry) */
+ static uint32_t
+-genjmp(mrc_codegen_scope *s, mrc_code i, uint32_t pc)
++genjmp_short(mrc_codegen_scope *s, mrc_code i, uint32_t pc)
+ {
+   uint32_t pos;
+ 
+@@ -862,6 +918,20 @@ genjmp(mrc_codegen_scope *s, mrc_code i, uint32_t pc)
+   return pos;
+ }
+ 
++static uint32_t
++genjmp(mrc_codegen_scope *s, mrc_code i, uint32_t pc)
++{
++  if (i == OP_JMP && s->wide_jumps) {
++    uint32_t pos;
++
++    genop_0(s, OP_JMPW);
++    pos = s->pc;
++    gen_jmpdst_w(s, pc);
++    return pos;
++  }
++  return genjmp_short(s, i, pc);
++}
++
+ #define genjmp_0(s,i) genjmp(s,i,JMPLINK_START)
+ 
+ static uint32_t
+@@ -907,6 +977,31 @@ genjmp2(mrc_codegen_scope *s, mrc_code i, uint16_t a, uint32_t pc, int val)
+     }
+   }
+ 
++  if (s->wide_jumps) {
++    /* VxAce3DS: the opposite test hops over an OP_JMPW. OP_JMPNIL has no opposite, so it hops
++       onto the OP_JMPW over an OP_JMP that skips it. */
++    mrc_code hop = (i == OP_JMPIF) ? OP_JMPNOT : (i == OP_JMPNOT) ? OP_JMPIF : OP_JMPNIL;
++    if (a > 0xff) {
++      check_no_ext_ops(s, a, 0);
++      gen_B(s, OP_EXT1);
++      genop_0(s, hop);
++      gen_S(s, a);
++    }
++    else {
++      genop_0(s, hop);
++      gen_B(s, (uint8_t)a);
++    }
++    if (i == OP_JMPNIL) {
++      gen_S(s, 3);
++      genop_0(s, OP_JMP);
++    }
++    gen_S(s, 4);
++    genop_0(s, OP_JMPW);
++    pos = s->pc;
++    gen_jmpdst_w(s, pc);
++    s->lastlabel = s->pc;
++    return pos;
++  }
+   if (a > 0xff) {
+     check_no_ext_ops(s, a, 0);
+     gen_B(s, OP_EXT1);
+@@ -1230,7 +1325,7 @@ scope_finish(mrc_codegen_scope *s)
+ {
+   mrc_irep *irep = s->irep;
+ 
+-  if (0xff < s->nlocals) {
++  if (0x3ff < s->nlocals) {   /* VxAce3DS: was 0xff; the env keeps 10 bits of length (mruby/proc.h) */
+     codegen_error(s, "too many local variables");
+   }
+   irep->flags = 0;
+@@ -1512,10 +1607,27 @@ dispatch(mrc_codegen_scope *s, uint32_t pos0)
+ 
+   if (pos0 == JMPLINK_START) return 0;
+ 
++  if (s->wide_jumps && pos0 > 0 && s->iseq[pos0-1] == OP_JMPW) {
++    /* VxAce3DS: in a wide scope every jump that links here is an OP_JMPW, except OP_JMPUW
++       and the optional-argument table, which keep the 16-bit form */
++    const mrc_code *p = s->iseq + pos0;
++    int32_t link = (int32_t)((uint32_t)(p[0]<<16 | p[1]<<8 | p[2]) << 8) >> 8;
++    pos1 = pos0 + 3;
++    offset = s->pc - pos1;
++    if (offset > 0x7fffff) {
++      codegen_error(s, "too big jmp offset");
++    }
++    s->lastlabel = s->pc;
++    emit_B(s, pos0,   (uint8_t)(offset>>16));
++    emit_B(s, pos0+1, (uint8_t)(offset>>8));
++    emit_B(s, pos0+2, (uint8_t)offset);
++    if (link == 0) return 0;
++    return pos1+link;
++  }
+   pos1 = pos0 + 2;
+   offset = s->pc - pos1;
+   if (offset > INT16_MAX) {
+-    codegen_error(s, "too big jmp offset");
++    jump_overflow(s);
+   }
+   s->lastlabel = s->pc;
+   newpos = (int16_t)PEEK_S(s->iseq+pos0);
+@@ -1790,7 +1902,7 @@ gen_setxv(mrc_codegen_scope *s, uint8_t op, uint16_t dst, mrc_sym sym, int val)
+ }
+ 
+ static mrc_irep *
+-generate_code(mrc_ccontext *c, mrc_node *node, int val)
++generate_code_once(mrc_ccontext *c, mrc_node *node, int val)
+ {
+   mrc_codegen_scope *scope = scope_new(c, NULL, NULL);
+   struct mrc_jmpbuf *prev_jmp = c->jmp;
+@@ -1826,6 +1938,33 @@ generate_code(mrc_ccontext *c, mrc_node *node, int val)
+   MRC_END_EXC(c->jmp);
+ }
+ 
++/* VxAce3DS: when a jump doesn't fit OP_JMP (jump_overflow), compile again with OP_JMPW in that
++   scope only. Scopes are told apart by the order they're created in, which a retry doesn't change. */
++static mrc_irep *
++generate_code(mrc_ccontext *c, mrc_node *node, int val)
++{
++  uint32_t wide[MAX_WIDE_SCOPES];
++  uint32_t nwide = 0;
++  const uint32_t *prev_wide = c->wide_scopes;
++  uint32_t prev_n = c->n_wide_scopes;
++  mrc_irep *irep;
++
++  for (;;) {
++    int ai = mrc_gc_arena_save(c);
++    c->wide_scopes = wide;
++    c->n_wide_scopes = nwide;
++    c->scope_serial = 0;
++    c->jump_overflow = 0;
++    irep = generate_code_once(c, node, val);
++    if (irep || c->jump_overflow == 0) break;
++    mrc_gc_arena_restore(c, ai);
++    wide[nwide++] = c->jump_overflow - 1;
++  }
++  c->wide_scopes = prev_wide;
++  c->n_wide_scopes = prev_n;
++  return irep;
++}
++
+ MRC_API mrc_irep *
+ mrc_generate_code(mrc_ccontext *c, mrc_node *node)
+ {
+@@ -2838,12 +2977,12 @@ codegen_pattern(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t *f
+          unimplemented patterns falling to the default case) must not be
+          rewritten, or a neighboring byte would be corrupted. */
+       if (nint(pat_alt->left) != PM_ALTERNATION_PATTERN_NODE &&
+-          left_fail != JMPLINK_START && left_fail >= 2 && left_fail + 2 == s->pc &&
++          !s->wide_jumps && left_fail != JMPLINK_START && left_fail >= 2 && left_fail + 2 == s->pc &&
+           s->iseq[left_fail - 2] == OP_JMPNOT) {
+         /* Extract the previous link from the JMPNOT chain */
+         int16_t prev_offset = (int16_t)PEEK_S(s->iseq + left_fail);
+         int32_t next_addr = (int32_t)(left_fail + 2) + prev_offset;
+-        uint32_t prev_link = (next_addr == 0) ? JMPLINK_START : (uint32_t)next_addr;
++        uint32_t prev_link = (prev_offset == 0 || next_addr == 0) ? JMPLINK_START : (uint32_t)next_addr;
+         /* Convert JMPNOT to JMPIF */
+         s->iseq[left_fail - 2] = OP_JMPIF;
+         /* Clear offset to mark end of success chain */
+@@ -3701,10 +3840,8 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
+         mrc_constant_id_list_append(s, lv, locals->ids[i]);
+       }
+     }
+-    // free Prism's locals
+-    pm_constant_id_list_free(locals);
+-    locals->ids = NULL;
+-    locals->size = locals->capacity = 0;
++    /* VxAce3DS: Prism's list is kept (Prism frees it with the tree), because the long-jump
++       retry in generate_code compiles the same tree again. */
+   }
+ 
+   s = scope_new(s->c, s, lv);
+@@ -3758,10 +3895,10 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
+     pos = new_label(s);
+     for (i=0; i<oa; i++) {
+       new_label(s);
+-      genjmp_0(s, OP_JMP);
++      genjmp_short(s, OP_JMP, JMPLINK_START);
+     }
+     if (oa > 0) {
+-      genjmp_0(s, OP_JMP);
++      genjmp_short(s, OP_JMP, JMPLINK_START);
+     }
+     for (i = 0; i < oa; i++) {
+       CAST3(optional_parameter, parameters->optionals.nodes[i], opt);
+@@ -3974,7 +4111,7 @@ gen_begin(mrc_codegen_scope *s, mrc_node *tree, int val)
  }
  
  static void
@@ -421,7 +798,7 @@ index 14e0ebd..b3a3159 100644
  {
    CAST3(rescue, tree, rescue);
    if (nint((mrc_node *)rescue) != PM_RESCUE_NODE) {
-@@ -4016,20 +4020,25 @@ gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint3
+@@ -4016,20 +4153,25 @@ gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint3
    *pos1 = genjmp_0(s, OP_JMP);
    dispatch_linked(s, pos2);
  
@@ -450,7 +827,7 @@ index 14e0ebd..b3a3159 100644
    }
  }
  
-@@ -4046,6 +4055,7 @@ gen_ensure(mrc_codegen_scope *s, mrc_node *tree, uint32_t catch_entry, uint32_t
+@@ -4046,6 +4188,7 @@ gen_ensure(mrc_codegen_scope *s, mrc_node *tree, uint32_t catch_entry, uint32_t
    genop_1(s, OP_EXCEPT, idx);
    push();
    codegen(s, (mrc_node *)ensure->statements, NOVAL);
@@ -458,7 +835,7 @@ index 14e0ebd..b3a3159 100644
    pop();
    genop_1(s, OP_RAISEIF, idx);
    pop();
-@@ -4181,6 +4191,16 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+@@ -4181,6 +4324,16 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
      case PM_GLOBAL_VARIABLE_READ_NODE:
      {
        CAST(global_variable_read);
@@ -475,7 +852,7 @@ index 14e0ebd..b3a3159 100644
        int sym = new_sym(s, cast->name);
        genop_2(s, OP_GETGV, cursp(), sym);
        if (val) push();
-@@ -6068,7 +6088,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+@@ -6068,7 +6221,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
          genop_1(s, OP_EXCEPT, exc);
          push();
          /* rescue */
@@ -486,7 +863,7 @@ index 14e0ebd..b3a3159 100644
          if (pos1 != JMPLINK_START) {
            dispatch(s, pos1);
            genop_1(s, OP_RAISEIF, exc);
-@@ -6134,9 +6156,13 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+@@ -6134,9 +6289,13 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
        genop_1(s, OP_RAISEIF, exc);
        /* StandardError - execute rescue expression */
        dispatch(s, rescue_jmp);
@@ -502,7 +879,7 @@ index 14e0ebd..b3a3159 100644
  
        dispatch(s, noexc);
        if (val) push();
-@@ -6343,6 +6369,41 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+@@ -6343,6 +6502,41 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
          }
          break;
        default:
@@ -1621,6 +1998,21 @@ index 38554ad..6e949e5 100644
    mrb_define_method_raw(mrb, bob, MRB_OPSYM(neq), m);
  
    mrb_define_class_method_id(mrb, cls, MRB_SYM(new),                       mrb_class_new_class,      MRB_ARGS_OPT(1)|MRB_ARGS_BLOCK());
+diff --git a/src/codedump.c b/src/codedump.c
+index 4b0f294..81b480d 100644
+--- a/src/codedump.c
++++ b/src/codedump.c
+@@ -313,6 +313,10 @@ codedump(mrb_state *mrb, const mrb_irep *irep, FILE *out)
+       i = pc - irep->iseq;
+       fprintf(out, "JMP\t\t%03d\n", (int)i+(int16_t)a);
+       break;
++    CASE(OP_JMPW, W):
++      i = pc - irep->iseq;
++      fprintf(out, "JMPW\t\t%03d\n", (int)i+((int32_t)(a << 8) >> 8));
++      break;
+     CASE(OP_JMPUW, S):
+       i = pc - irep->iseq;
+       fprintf(out, "JMPUW\t\t%03d\n", (int)i+(int16_t)a);
 diff --git a/src/gc.c b/src/gc.c
 index 1fe579f..e725d3f 100644
 --- a/src/gc.c
@@ -2739,7 +3131,7 @@ index 84ddc88..06ee49d 100644
  
  static int
 diff --git a/src/vm.c b/src/vm.c
-index c1faed2..3d309f3 100644
+index c1faed2..34fc0dd 100644
 --- a/src/vm.c
 +++ b/src/vm.c
 @@ -21,6 +21,22 @@
@@ -3019,11 +3411,18 @@ index c1faed2..3d309f3 100644
          struct RObject *o = mrb_obj_ptr(recv);
          if (MRB_OBJ_SHAPED_P(o) && o->iv && !mrb_frozen_p(o)) {
            mrb_shaped_iv *siv = (mrb_shaped_iv*)o->iv;
-@@ -3418,11 +3594,13 @@ RETRY_TRY_BLOCK:
+@@ -3418,11 +3594,20 @@ RETRY_TRY_BLOCK:
  
      CASE(OP_JMP, S) {
        ci->pc += (int16_t)a;
 +      if ((int16_t)a < 0) ENTER_FRAME;
++      JUMP;
++    }
++    CASE(OP_JMPW, W) {
++      /* a 24-bit signed offset: the compiler uses it in a method whose jumps don't fit OP_JMP */
++      int32_t off = (int32_t)(a << 8) >> 8;
++      ci->pc += off;
++      if (off < 0) ENTER_FRAME;
        JUMP;
      }
      CASE(OP_JMPIF, BS) {
@@ -3033,7 +3432,7 @@ index c1faed2..3d309f3 100644
          JUMP;
        }
        NEXT;
-@@ -3430,6 +3608,7 @@ RETRY_TRY_BLOCK:
+@@ -3430,6 +3615,7 @@ RETRY_TRY_BLOCK:
      CASE(OP_JMPNOT, BS) {
        if (!mrb_test(regs[a])) {
          ci->pc += (int16_t)b;
@@ -3041,7 +3440,7 @@ index c1faed2..3d309f3 100644
          JUMP;
        }
        NEXT;
-@@ -3577,13 +3756,13 @@ RETRY_TRY_BLOCK:
+@@ -3577,13 +3763,13 @@ RETRY_TRY_BLOCK:
      CASE(OP_SSEND, BBB) {
        regs[a] = regs[0];
      }
@@ -3057,7 +3456,7 @@ index c1faed2..3d309f3 100644
  
      CASE(OP_SSENDB, BBB) {
        regs[a] = regs[0];
-@@ -3591,12 +3770,46 @@ RETRY_TRY_BLOCK:
+@@ -3591,12 +3777,46 @@ RETRY_TRY_BLOCK:
      goto L_SENDB;
  
      CASE(OP_SEND, BBB)
@@ -3106,7 +3505,7 @@ index c1faed2..3d309f3 100644
  
      L_SEND_SYM:
      c = 1;
-@@ -3608,6 +3821,143 @@ RETRY_TRY_BLOCK:
+@@ -3608,6 +3828,143 @@ RETRY_TRY_BLOCK:
      L_SENDB:
      mid = irep->syms[b];
      L_SENDB_SYM:
@@ -3250,7 +3649,7 @@ index c1faed2..3d309f3 100644
      {
        mrb_method_t m;
        mrb_value recv, blk;
-@@ -3715,7 +4065,7 @@ RETRY_TRY_BLOCK:
+@@ -3715,7 +4072,7 @@ RETRY_TRY_BLOCK:
            irep = p->body.irep;
            stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
            ci->pc = irep->iseq;
@@ -3259,7 +3658,7 @@ index c1faed2..3d309f3 100644
          }
          else {
            if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
-@@ -3731,6 +4081,9 @@ RETRY_TRY_BLOCK:
+@@ -3731,6 +4088,9 @@ RETRY_TRY_BLOCK:
  
        /* cfunc epilogue */
        mrb_gc_arena_shrink(mrb, ai);
@@ -3269,7 +3668,7 @@ index c1faed2..3d309f3 100644
        if (mrb_unlikely(mrb->exc)) goto L_RAISE;
        ci = mrb->c->ci;
        if (!ci->u.keep_context) { /* return from context modifying method (resume/yield) */
-@@ -3747,6 +4100,9 @@ RETRY_TRY_BLOCK:
+@@ -3747,6 +4107,9 @@ RETRY_TRY_BLOCK:
        ci->stack[0] = recv;
        /* pop stackpos */
        ci = cipop(mrb);
@@ -3279,7 +3678,7 @@ index c1faed2..3d309f3 100644
        JUMP;
      }
  
-@@ -3767,7 +4123,7 @@ RETRY_TRY_BLOCK:
+@@ -3767,7 +4130,7 @@ RETRY_TRY_BLOCK:
        ci = mrb->c->ci;
        if (r == VM_RAISE) goto L_RAISE;
        if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
@@ -3288,7 +3687,7 @@ index c1faed2..3d309f3 100644
      }
  
      CASE(OP_BLKCALL, BB) {
-@@ -3776,6 +4132,33 @@ RETRY_TRY_BLOCK:
+@@ -3776,6 +4139,33 @@ RETRY_TRY_BLOCK:
          mrb_raisef(mrb, E_TYPE_ERROR, "wrong type %T (expected Proc)", regs[a]);
        }
        const struct RProc *p = mrb_proc_ptr(regs[a]);
@@ -3322,7 +3721,7 @@ index c1faed2..3d309f3 100644
        /* CINFO_NONE rather than CINFO_DIRECT: the proc runs inside this
           mrb_vm_exec(), so a break crossing this frame is unwound here. The
           unwind throws past any frame it finds carrying another cci, out to a
-@@ -3785,7 +4168,7 @@ RETRY_TRY_BLOCK:
+@@ -3785,7 +4175,7 @@ RETRY_TRY_BLOCK:
        ci = mrb->c->ci;
        if (r == VM_RAISE) goto L_RAISE;
        if (r == VM_RETURN_NIL) { a = 0; goto L_OP_RETURN_BODY; }
@@ -3331,7 +3730,7 @@ index c1faed2..3d309f3 100644
      }
  
      CASE(OP_SUPER, BB) {
-@@ -3817,6 +4200,13 @@ RETRY_TRY_BLOCK:
+@@ -3817,6 +4207,13 @@ RETRY_TRY_BLOCK:
      }
  
      CASE(OP_ENTER, W) {
@@ -3345,7 +3744,7 @@ index c1faed2..3d309f3 100644
        if (vm_op_enter(mrb, a) == VM_RAISE) goto L_RAISE;
        ci = mrb->c->ci;
        irep = ci->proc->body.irep;
-@@ -3927,6 +4317,17 @@ RETRY_TRY_BLOCK:
+@@ -3927,6 +4324,17 @@ RETRY_TRY_BLOCK:
      L_RETURN_FALSE:
        v = mrb_false_value();
      L_RETURN:
@@ -3363,7 +3762,7 @@ index c1faed2..3d309f3 100644
        /* cipop below may allocate (env unshare), and the returning frame's
           slots are no longer scanned after the pop, so keep a heap return
           value in the arena; immediates need no protection and skipping the
-@@ -4015,8 +4416,58 @@ RETRY_TRY_BLOCK:
+@@ -4015,8 +4423,58 @@ RETRY_TRY_BLOCK:
  
        ci[1].stack[0] = v;
        mrb_gc_arena_restore(mrb, ai);
@@ -3422,7 +3821,7 @@ index c1faed2..3d309f3 100644
  
      CASE(OP_BLKPUSH, BS) {
        if (vm_op_blkpush(mrb, a, b) == VM_RAISE) goto L_RAISE;
-@@ -4447,6 +4898,14 @@ RETRY_TRY_BLOCK:
+@@ -4447,6 +4905,14 @@ RETRY_TRY_BLOCK:
      CASE(OP_STRING, BB) {
        mrb_int len;
  
