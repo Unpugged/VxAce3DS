@@ -20,6 +20,8 @@ Princess & Conquest (branch `pnc`, reaches its title screen and a new game in th
   operations a frame.
 - `Bitmap#fill_rect` writes whole words, about 3 times faster for a full-screen fill.
 - Test hook: `sd:/rpgcia/vxace3ds/autoinput.txt` presses buttons at given times (emulator runs).
+- `runtime/tools/run_cia.ps1` stops only the Azahar it started and leaves Azahar's settings alone, so it can run
+  next to other emulator runs; it can take screenshots of the Azahar window.
 
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
