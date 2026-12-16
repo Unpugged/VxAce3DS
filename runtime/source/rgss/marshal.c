@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <3ds.h>
 #include <mruby.h>
 #include <mruby/array.h>
 #include <mruby/class.h>
@@ -92,7 +93,22 @@ typedef struct
 	mrb_value objects;   /* Array: every non-immediate object, in order of appearance */
 	Scratch* syms;       /* mrb_sym[] */
 	Scratch* classes;    /* ClassEntry[]: classes already looked up in this load */
+
+	/* Lazy lists (see "lazy lists" below). Zero in an ordinary load. */
+	struct LazyFile* lazy_file;   /* set: RPG::CommonEvent's @list is skipped and read when used */
+	struct RClass* lazy_class;
+	mrb_sym lazy_ivar;
+	Scratch* skips;      /* SkipRange[]: the objects that were skipped, by number */
+	mrb_int skipped;     /* objects skipped so far */
+	mrb_int range_base;  /* number of the first object of the list being skipped */
+	bool bad_link;       /* the list being skipped refers to an object before it */
+	mrb_int obj_base;    /* reading one list: the number its first object had in the file */
 } Loader;
+
+typedef struct
+{
+	mrb_int start, count;
+} SkipRange;
 
 /* A class named in the data, looked up once per load. Data files name few classes (RPG::Event,
  * RPG::EventCommand, ...) many thousands of times, and resolving "A::B" walks constants each time. */
@@ -231,6 +247,186 @@ static ClassEntry* r_class_entry(Loader* L)
 
 static mrb_value r_class(Loader* L) { return mrb_obj_value(r_class_entry(L)->cls); }
 
+/* ================================================================ lazy lists
+ *
+ * Some games keep megabytes of event commands in CommonEvents.rvdata2 (Princess & Conquest: 18 MB,
+ * 523,000 commands, several times the 3DS's memory once loaded). When a data file is that big,
+ * load_data skips each RPG::CommonEvent's @list: it only notes where the list is in the file, and
+ * RPG::CommonEvent#list (ruby/20_rpg.rb) reads it from there the first time it's needed.
+ *
+ * Objects are numbered in the order they appear, and later data refers back to them by number, so a
+ * skipped list still counts its objects (SkipRange). A list that refers to an object before it is
+ * read normally instead. Reading one list later starts with the symbols the file had defined up to
+ * it, and object numbers offset by obj_base. */
+
+typedef struct LazyFile
+{
+	char path[256];
+	mrb_sym* syms;       /* every symbol the file defines, in order */
+	size_t nsyms;
+} LazyFile;
+
+typedef struct
+{
+	LazyFile* file;
+	uint32_t offset, size;   /* bytes of the list in the file */
+	mrb_int obj_base;
+	uint32_t nsyms;          /* symbols defined before the list */
+} LazyList;
+
+static LazyList* lazy_lists;
+static size_t lazy_count, lazy_cap;
+
+/* An object number from a link, as an index into L->objects. -1: a skipped object. */
+static int64_t r_link(Loader* L, int64_t i)
+{
+	i -= L->obj_base;
+	if (!L->skips || L->skips->count == 0) return i;
+	const SkipRange* s = L->skips->items;
+	int64_t adjust = 0;
+	for (size_t k = 0; k < L->skips->count && s[k].start <= i; k++)
+	{
+		if (i < s[k].start + s[k].count) return -1;
+		adjust += s[k].count;
+	}
+	return i - adjust;
+}
+
+static void skip_object(Loader* L);
+
+static void skip_symbol(Loader* L)
+{
+	mrb_state* mrb = L->mrb;
+	int type = r_byte(L);
+	if (type == ':') { r_symreal(L); return; }
+	if (type == ';') { r_long(L); return; }
+	if (type == 'I')
+	{
+		if (r_byte(L) != ':') mrb_raise(L->mrb, E_ARGUMENT_ERROR, "dump format error (symlink with encoding)");
+		r_symreal(L);
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) { skip_symbol(L); skip_object(L); }
+		return;
+	}
+	mrb_raisef(L->mrb, E_ARGUMENT_ERROR, "dump format error for symbol(0x%x)", type);
+}
+
+/* Walks over one object without building it, counting the objects and defining the symbols in it. */
+static void skip_object(Loader* L)
+{
+	mrb_state* mrb = L->mrb;
+	size_t len;
+	int type = r_byte(L);
+	switch (type)
+	{
+	case '0': case 'T': case 'F': break;
+	case 'i': r_long(L); break;
+	case ':': r_symreal(L); break;
+	case ';': r_long(L); break;
+	case '@':
+	{
+		int64_t i = r_long(L);
+		if (i < L->range_base) L->bad_link = true;
+		break;
+	}
+	case 'I':
+	{
+		skip_object(L);
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) { skip_symbol(L); skip_object(L); }
+		break;
+	}
+	case 'f': case '"': L->skipped++; r_bytes(L, &len); break;
+	case '/': L->skipped++; r_bytes(L, &len); r_byte(L); break;
+	case 'l':
+	{
+		L->skipped++;
+		r_byte(L);
+		int64_t n = r_long(L);
+		if (n < 0 || n * 2 > L->end - L->p) short_data(L);
+		L->p += n * 2;
+		break;
+	}
+	case '[':
+	{
+		L->skipped++;
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) skip_object(L);
+		break;
+	}
+	case '{': case '}':
+	{
+		L->skipped++;
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) { skip_object(L); skip_object(L); }
+		if (type == '}') skip_object(L);
+		break;
+	}
+	case 'o':
+	{
+		skip_symbol(L);
+		L->skipped++;
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) { skip_symbol(L); skip_object(L); }
+		break;
+	}
+	case 'u': skip_symbol(L); r_bytes(L, &len); L->skipped++; break;
+	case 'U': skip_symbol(L); L->skipped++; skip_object(L); break;
+	case 'e': case 'C': skip_symbol(L); skip_object(L); break;
+	case 'S':
+	{
+		skip_symbol(L);
+		L->skipped++;
+		int64_t n = r_long(L);
+		for (int64_t i = 0; i < n; i++) { skip_symbol(L); skip_object(L); }
+		break;
+	}
+	case 'c': case 'm': case 'M': r_bytes(L, &len); L->skipped++; break;
+	default:
+		mrb_raisef(L->mrb, E_ARGUMENT_ERROR, "dump format error (0x%x)", type);
+	}
+}
+
+/* @list of an RPG::CommonEvent in a lazy load: skipped and noted, or read if it can't be. */
+static mrb_value r_lazy(Loader* L, mrb_value obj)
+{
+	mrb_state* mrb = L->mrb;
+	const uint8_t* at = L->p;
+	size_t nsyms = L->syms->count;
+	mrb_int before = L->skipped;
+	L->range_base = RARRAY_LEN(L->objects) + L->skipped;
+	L->bad_link = false;
+	skip_object(L);
+	mrb_int count = L->skipped - before;
+	if (L->bad_link || count == 0 || L->p - at > 0x7fffffff)
+	{
+		L->p = at;   /* read it now, as usual */
+		L->syms->count = nsyms;
+		L->skipped = before;
+		return r_object(L);
+	}
+	SkipRange* s = scratch_grow(mrb, L->skips, sizeof(SkipRange));
+	s->start = L->range_base;
+	s->count = count;
+	if (lazy_count == lazy_cap)
+	{
+		size_t cap = lazy_cap ? lazy_cap * 2 : 256;
+		LazyList* n = realloc(lazy_lists, cap * sizeof(LazyList));
+		if (!n) mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory: lazy list table");
+		lazy_lists = n;
+		lazy_cap = cap;
+	}
+	LazyList* e = &lazy_lists[lazy_count];
+	e->file = L->lazy_file;
+	e->offset = (uint32_t)(at - L->start);
+	e->size = (uint32_t)(L->p - at);
+	e->obj_base = L->range_base;
+	e->nsyms = (uint32_t)nsyms;
+	mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@lazy_list"), mrb_int_value(mrb, (mrb_int)lazy_count));
+	lazy_count++;
+	return mrb_nil_value();
+}
+
 /* Instance variables after an object ('o') or an 'I' wrapper. Encoding markers are skipped. */
 static void r_ivars(Loader* L, mrb_value obj)
 {
@@ -239,7 +435,8 @@ static void r_ivars(Loader* L, mrb_value obj)
 	for (int64_t i = 0; i < n; i++)
 	{
 		mrb_sym key = r_symbol(L);
-		mrb_value val = r_object(L);
+		mrb_value val = (L->lazy_file && key == L->lazy_ivar && !mrb_immediate_p(obj) && mrb_obj_class(L->mrb, obj) == L->lazy_class)
+			? r_lazy(L, obj) : r_object(L);
 		mrb_int len;
 		const char* name = mrb_sym_name_len(L->mrb, key, &len);
 		if (len > 1 && name[0] == '@' && !mrb_immediate_p(obj)) mrb_iv_set(L->mrb, obj, key, val);
@@ -303,7 +500,7 @@ static mrb_value r_object(Loader* L)
 
 	case '@':
 	{
-		int64_t i = r_long(L);
+		int64_t i = r_link(L, r_long(L));
 		if (i < 0 || i >= RARRAY_LEN(L->objects)) mrb_raise(mrb, E_ARGUMENT_ERROR, "dump format error (unlinked)");
 		v = RARRAY_PTR(L->objects)[i];
 		break;
@@ -469,21 +666,40 @@ static mrb_value r_object(Loader* L)
 
 static mrb_value load_body(mrb_state* mrb, void* ud) { return r_object((Loader*)ud); }
 
-/* Parses one object from data; *used gets the number of bytes consumed. */
-static mrb_value marshal_load_bytes(mrb_state* mrb, const uint8_t* data, size_t size, size_t* used)
+/* Parses one object from data; *used gets the number of bytes consumed. With lazy, RPG::CommonEvent
+ * lists are skipped (lazy lists, above); with list, data is one list noted by a lazy load. */
+static mrb_value marshal_load_with(mrb_state* mrb, const uint8_t* data, size_t size, size_t* used,
+                                   LazyFile* lazy, const LazyList* list)
 {
 	Loader L = { mrb, data, data, data + size, mrb_nil_value(), NULL, NULL };
-	if (size < 2) mrb_raise(mrb, E_ARGUMENT_ERROR, "marshal data too short");
-	if (data[0] != MARSHAL_MAJOR || data[1] > MARSHAL_MINOR)
-		mrb_raisef(mrb, E_TYPE_ERROR, "incompatible marshal file format (can't be read)\n\tformat version %d.%d required; %d.%d given",
-		           MARSHAL_MAJOR, MARSHAL_MINOR, data[0], data[1]);
-	L.p += 2;
+	if (!list)
+	{
+		if (size < 2) mrb_raise(mrb, E_ARGUMENT_ERROR, "marshal data too short");
+		if (data[0] != MARSHAL_MAJOR || data[1] > MARSHAL_MINOR)
+			mrb_raisef(mrb, E_TYPE_ERROR, "incompatible marshal file format (can't be read)\n\tformat version %d.%d required; %d.%d given",
+			           MARSHAL_MAJOR, MARSHAL_MINOR, data[0], data[1]);
+		L.p += 2;
+	}
 
 	int arena = mrb_gc_arena_save(mrb);
-	mrb_value holder, holder2;
+	mrb_value holder, holder2, holder3;
 	L.syms = scratch_new(mrb, &holder);
 	L.classes = scratch_new(mrb, &holder2);
 	L.objects = mrb_ary_new(mrb);
+	if (lazy)
+	{
+		L.lazy_file = lazy;
+		L.skips = scratch_new(mrb, &holder3);
+		L.lazy_ivar = mrb_intern_lit(mrb, "@list");
+		mrb_value rpg = mrb_obj_value(mrb_module_get(mrb, "RPG"));
+		L.lazy_class = mrb_class_ptr(mrb_const_get(mrb, rpg, mrb_intern_lit(mrb, "CommonEvent")));
+	}
+	if (list)
+	{
+		for (uint32_t i = 0; i < list->nsyms; i++)
+			*(mrb_sym*)scratch_grow(mrb, L.syms, sizeof(mrb_sym)) = list->file->syms[i];
+		L.obj_base = list->obj_base;
+	}
 
 	/* Nearly everything built while loading stays alive, so collecting during the load only
 	 * rescans an ever-larger heap: a 800 KB map took ~50 s on a New 3DS, mostly in GC. Turn it
@@ -491,10 +707,18 @@ static mrb_value marshal_load_bytes(mrb_state* mrb, const uint8_t* data, size_t 
 	mrb_bool was_disabled = mrb->gc.disabled;
 	if (size > 64 * 1024 && rgss_can_collect() && heap_would_grow(size * 10)) mrb_full_gc(mrb);   /* objects take about that */
 	mrb->gc.disabled = TRUE;
+	size_t lazy_start = lazy_count;
 	mrb_bool failed;
 	mrb_value v = mrb_protect_error(mrb, load_body, &L, &failed);
 	mrb->gc.disabled = was_disabled;
-	if (failed) mrb_exc_raise(mrb, v);
+	if (failed) { lazy_count = lazy_start; mrb_exc_raise(mrb, v); }
+	if (lazy)
+	{
+		lazy->nsyms = L.syms->count;
+		lazy->syms = malloc(lazy->nsyms * sizeof(mrb_sym) + 1);
+		if (!lazy->syms) { lazy_count = lazy_start; mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory: lazy list symbols"); }
+		memcpy(lazy->syms, L.syms->items, lazy->nsyms * sizeof(mrb_sym));
+	}
 
 	*used = (size_t)(L.p - L.start);
 	mrb_gc_arena_restore(mrb, arena);
@@ -502,11 +726,126 @@ static mrb_value marshal_load_bytes(mrb_state* mrb, const uint8_t* data, size_t 
 	return v;
 }
 
+static mrb_value marshal_load_bytes(mrb_state* mrb, const uint8_t* data, size_t size, size_t* used)
+{
+	return marshal_load_with(mrb, data, size, used, NULL, NULL);
+}
+
 mrb_value rgss_marshal_load(mrb_state* mrb, mrb_value str)
 {
 	size_t used;
 	mrb_value keep = mrb_str_dup(mrb, str);   /* the game could change str from a _load method */
 	return marshal_load_bytes(mrb, (const uint8_t*)RSTRING_PTR(keep), RSTRING_LEN(keep), &used);
+}
+
+typedef struct
+{
+	const uint8_t* buf;
+	size_t n, used;
+	LazyFile* lf;
+	const LazyList* e;
+} LazyArgs;
+
+static mrb_value lazy_body(mrb_state* mrb, void* ud)
+{
+	LazyArgs* a = ud;
+	return marshal_load_with(mrb, a->buf, a->n, &a->used, a->lf, NULL);
+}
+
+static mrb_value list_body(mrb_state* mrb, void* ud)
+{
+	LazyArgs* a = ud;
+	return marshal_load_with(mrb, a->buf, a->n, &a->used, NULL, a->e);
+}
+
+/* A buffer for a big read: from the graphics (linear) heap when it has room, which is mostly empty
+ * while a game loads its database, so the main heap doesn't grow for good (heap.h). */
+static void* big_alloc(size_t n, bool* linear)
+{
+	void* p = linearAlloc(n);
+	*linear = p != NULL;
+	return p ? p : malloc(n);
+}
+
+static void big_free(void* p, bool linear)
+{
+	if (linear) linearFree(p); else free(p);
+}
+
+static bool read_range(FILE* f, long offset, uint8_t* buf, size_t size)
+{
+	if (fseek(f, offset, SEEK_SET) != 0) return false;
+	size_t got = 0;
+	while (got < size)
+	{
+		size_t want = size - got > 1024 * 1024 ? 1024 * 1024 : size - got;
+		size_t n = fread(buf + got, 1, want, f);
+		if (n == 0) return false;
+		got += n;
+	}
+	return true;
+}
+
+/* load_data for a big file (io.c): like Marshal.load of its contents, but RPG::CommonEvent lists
+ * stay in the file until used. Nil if the file can't be read; raises if the data can't be loaded
+ * this way, and the caller then loads it as usual. */
+mrb_value rgss_marshal_load_lazy(mrb_state* mrb, const char* path)
+{
+	FILE* f = fopen(path, "rb");
+	if (!f) return mrb_nil_value();
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	bool linear;
+	uint8_t* buf = n > 0 ? big_alloc((size_t)n, &linear) : NULL;
+	if (!buf || !read_range(f, 0, buf, (size_t)n))
+	{
+		fclose(f);
+		if (buf) big_free(buf, linear);
+		return mrb_nil_value();
+	}
+	fclose(f);
+	LazyFile* lf = calloc(1, sizeof(LazyFile));
+	if (!lf) { big_free(buf, linear); mrb_raise(mrb, E_RUNTIME_ERROR, "out of memory: lazy file"); }
+	snprintf(lf->path, sizeof(lf->path), "%s", path);
+	mrb_bool failed;
+	LazyArgs a = { buf, (size_t)n, 0, lf, NULL };
+	mrb_value v = mrb_protect_error(mrb, lazy_body, &a, &failed);
+	big_free(buf, linear);
+	if (failed) { free(lf); mrb_exc_raise(mrb, v); }
+	return v;
+}
+
+/* Marshal.__lazy_list(handle): reads a list a lazy load left in its file. */
+static mrb_value m_lazy_list(mrb_state* mrb, mrb_value self)
+{
+	mrb_int h;
+	mrb_get_args(mrb, "i", &h);
+	if (h < 0 || (size_t)h >= lazy_count) mrb_raise(mrb, E_INDEX_ERROR, "no such lazy list");
+	const LazyList* e = &lazy_lists[h];
+	FILE* f = fopen(e->file->path, "rb");
+	if (!f) mrb_raisef(mrb, E_RUNTIME_ERROR, "can't open %s", e->file->path);
+	bool linear;
+	uint8_t* buf = big_alloc(e->size, &linear);
+	bool ok = buf && read_range(f, (long)e->offset, buf, e->size);
+	fclose(f);
+	if (!ok) { if (buf) big_free(buf, linear); mrb_raisef(mrb, E_RUNTIME_ERROR, "can't read %s", e->file->path); }
+	uint64_t pt = prof_enter();
+	mrb_bool failed;
+	LazyArgs a = { buf, e->size, 0, NULL, e };
+	mrb_value v = mrb_protect_error(mrb, list_body, &a, &failed);
+	prof_leave(PROF_UNMARSHAL, pt, NULL);
+	big_free(buf, linear);
+	if (failed) mrb_exc_raise(mrb, v);
+	return v;
+}
+
+/* Marshal.__lazy_size(handle): bytes the list takes in its file, for the cache in ruby/20_rpg.rb. */
+static mrb_value m_lazy_size(mrb_state* mrb, mrb_value self)
+{
+	mrb_int h;
+	mrb_get_args(mrb, "i", &h);
+	if (h < 0 || (size_t)h >= lazy_count) return mrb_fixnum_value(0);
+	return mrb_int_value(mrb, (mrb_int)lazy_lists[h].size);
 }
 
 /* Marshal.load(string_or_io, proc = nil). From an IO, the rest of the stream is read and the
@@ -965,6 +1304,8 @@ void rgss_init_marshal(mrb_state* mrb)
 	mrb_define_module_function(mrb, m, "load", m_load, MRB_ARGS_ARG(1, 1));
 	mrb_define_module_function(mrb, m, "restore", m_load, MRB_ARGS_ARG(1, 1));
 	mrb_define_module_function(mrb, m, "dump", m_dump, MRB_ARGS_ARG(1, 2));
+	mrb_define_module_function(mrb, m, "__lazy_list", m_lazy_list, MRB_ARGS_REQ(1));
+	mrb_define_module_function(mrb, m, "__lazy_size", m_lazy_size, MRB_ARGS_REQ(1));
 	mrb_define_const(mrb, m, "MAJOR_VERSION", mrb_fixnum_value(MARSHAL_MAJOR));
 	mrb_define_const(mrb, m, "MINOR_VERSION", mrb_fixnum_value(MARSHAL_MINOR));
 }

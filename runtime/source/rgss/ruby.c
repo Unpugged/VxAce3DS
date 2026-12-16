@@ -278,6 +278,7 @@ static void define_bindings(mrb_state* mrb)
 	rgss_init_tilemap(mrb);
 	rgss_init_io(mrb);
 	rgss_init_marshal(mrb);
+	rgss_init_crypt(mrb);
 	rgss_init_json(mrb);
 	rgss_init_keyscript(mrb);
 	rgss_init_audio(mrb);

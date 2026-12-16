@@ -290,6 +290,8 @@ bool controls_save(void)
 	return ok;
 }
 
+static void autoinput_load(void);
+
 void controls_init(void)
 {
 	u64 tid = 0;
@@ -297,15 +299,61 @@ void controls_init(void)
 	snprintf(ini_path, sizeof(ini_path), CONTROLS_DIR "/%016llX.ini", tid);
 	for (int m = 0; m < CTL_MODE_COUNT; m++) controls_reset(m);
 	bool saved = load();
+	autoinput_load();
 	log_printf("Controls: %s, %s; screen: %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
 	           screen_ids[screen_size]);
+}
+
+/* ---------------------------------------------------------------- test input */
+
+/* A test hook for emulator runs, where a hidden window gets no keys: if sdmc:/rpgcia/vxace3ds/autoinput.txt
+ * exists, each line "<seconds> <button> [<seconds held>]" holds that button (an id from the buttons table:
+ * A, START, DUP, ...) at that time since boot, for 0.2 s unless given. Without the file nothing happens. */
+#define AUTOINPUT_PATH "sdmc:/rpgcia/vxace3ds/autoinput.txt"
+#define AUTOINPUT_MAX 256
+static struct { u64 from, to; u32 key; } autoinput[AUTOINPUT_MAX];
+static int autoinput_count;
+
+static void autoinput_load(void)
+{
+	FILE* f = fopen(AUTOINPUT_PATH, "r");
+	if (!f) return;
+	u64 now = osGetTime();
+	char line[128], id[32];
+	while (autoinput_count < AUTOINPUT_MAX && fgets(line, sizeof(line), f))
+	{
+		double at, hold = 0.2;
+		if (sscanf(line, "%lf %31s %lf", &at, id, &hold) < 2) continue;
+		for (int b = 0; b < BTN_COUNT; b++)
+			if (strcasecmp(id, buttons[b].id) == 0)
+			{
+				autoinput[autoinput_count].from = now + (u64)(at * 1000);
+				autoinput[autoinput_count].to = now + (u64)((at + hold) * 1000);
+				autoinput[autoinput_count++].key = buttons[b].key;
+				break;
+			}
+	}
+	fclose(f);
+	log_printf("Test input: %d button presses from %s\n", autoinput_count, AUTOINPUT_PATH);
+}
+
+static u32 keys_held(void)
+{
+	u32 h = hidKeysHeld();
+	if (autoinput_count)
+	{
+		u64 now = osGetTime();
+		for (int i = 0; i < autoinput_count; i++)
+			if (now >= autoinput[i].from && now < autoinput[i].to) h |= autoinput[i].key;
+	}
+	return h;
 }
 
 /* ---------------------------------------------------------------- each frame */
 
 u32 buttons_held(void)
 {
-	u32 h = hidKeysHeld(), set = 0;
+	u32 h = keys_held(), set = 0;
 	for (int b = 0; b < BTN_COUNT; b++) if (h & buttons[b].key) set |= BIT(b);
 	return set;
 }

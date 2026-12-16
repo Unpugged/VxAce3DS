@@ -830,14 +830,26 @@ static void composite_rows(void* ctx, int r0, int r1)
 
 typedef struct { uint8_t* px; int stride, x, y, w; uint8_t rgba[4]; } FillJob;
 
+/* Pixels are 4-byte aligned RGBA, so a fill stores whole words: one run when the rows are full width. */
+static void fill_words(uint32_t* d, size_t n, uint32_t v)
+{
+	if (v == 0) { memset(d, 0, n * 4); return; }
+	for (; n >= 8; n -= 8, d += 8) { d[0] = v; d[1] = v; d[2] = v; d[3] = v; d[4] = v; d[5] = v; d[6] = v; d[7] = v; }
+	while (n--) *d++ = v;
+}
+
 static void fill_rows(void* ctx, int r0, int r1)
 {
 	const FillJob* j = ctx;
-	for (int yy = j->y + r0; yy < j->y + r1; yy++)
+	uint32_t v;
+	memcpy(&v, j->rgba, 4);
+	if (j->x == 0 && j->w == j->stride)
 	{
-		uint8_t* d = j->px + ((size_t)yy * j->stride + j->x) * 4;
-		for (int xx = 0; xx < j->w; xx++, d += 4) memcpy(d, j->rgba, 4);
+		fill_words((uint32_t*)(j->px + (size_t)(j->y + r0) * j->stride * 4), (size_t)(r1 - r0) * j->w, v);
+		return;
 	}
+	for (int yy = j->y + r0; yy < j->y + r1; yy++)
+		fill_words((uint32_t*)(j->px + ((size_t)yy * j->stride + j->x) * 4), (size_t)j->w, v);
 }
 
 /* Source-over composite of src (sx, sy, sw, sh) scaled into dst (dx, dy, dw, dh). */

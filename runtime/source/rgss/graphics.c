@@ -36,6 +36,7 @@
 
 static C3D_RenderTarget* top;
 static C3D_Tex game_tex, frozen_tex;
+static GPU_TEXCOLOR frame_fmt = GPU_RGBA8;   /* GPU_RGB565 when a 32-bit frame doesn't fit in VRAM */
 static C3D_RenderTarget* game_target;
 static int tex_w, tex_h;
 static bool targets_ready, frozen;
@@ -104,12 +105,21 @@ static bool create_targets(void)
 	tex_h = pow2(screen_h);
 	/* Render targets must live in VRAM. The frozen copy is only sampled, so ordinary memory
 	 * does (VRAM is just 6 MB); freeze fills it with a straight copy of the finished frame. */
+	frame_fmt = GPU_RGBA8;
 	if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGBA8))
 	{
-		log_printf("No VRAM for a %dx%d frame texture\n", tex_w, tex_h);
-		return false;
+		/* A screen above 512 px in either direction (800x608 and so on) needs a 1024x1024 texture: 4 MB at
+		 * 32 bits, more than VRAM has left. At 16 bits it's 2 MB, the size a 640x480 game uses. The frame is
+		 * shown scaled down on the 400x240 top screen, so the lost color depth barely shows. */
+		if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGB565))
+		{
+			log_printf("No VRAM for a %dx%d frame texture\n", tex_w, tex_h);
+			return false;
+		}
+		frame_fmt = GPU_RGB565;
+		log_printf("Screen %dx%d: 16-bit frame texture (no VRAM for 32 bits)\n", screen_w, screen_h);
 	}
-	if (!C3D_TexInit(&frozen_tex, tex_w, tex_h, GPU_RGBA8))
+	if (!C3D_TexInit(&frozen_tex, tex_w, tex_h, frame_fmt))
 	{
 		log_printf("No memory for the frozen-frame texture\n");
 		C3D_TexDelete(&game_tex);
@@ -886,17 +896,29 @@ void graphics_snap(uint8_t* px)
 {
 	if (!frozen) finish_frame();
 	/* 8x8 tiles with pixels in Morton order, as in bitmap.c's swizzle_rows */
-	const u32* src = frozen ? frozen_tex.data : game_tex.data;
+	const void* data = frozen ? frozen_tex.data : game_tex.data;
 	for (int y = 0; y < screen_h; y++)
 	{
 		const u32 base = ((y >> 3) * (tex_w >> 3)) << 6;
 		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
 		for (int x = 0; x < screen_w; x++, px += 4)
 		{
-			u32 c = src[base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits)];
-			px[0] = c >> 24;
-			px[1] = c >> 16;
-			px[2] = c >> 8;
+			u32 i = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
+			if (frame_fmt == GPU_RGB565)
+			{
+				u32 c = ((const u16*)data)[i];
+				u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+				px[0] = (r << 3) | (r >> 2);
+				px[1] = (g << 2) | (g >> 4);
+				px[2] = (b << 3) | (b >> 2);
+			}
+			else
+			{
+				u32 c = ((const u32*)data)[i];
+				px[0] = c >> 24;
+				px[1] = c >> 16;
+				px[2] = c >> 8;
+			}
 			px[3] = 255;
 		}
 	}
@@ -933,7 +955,8 @@ bool graphics_transition(int duration) { return crossfade(duration, false); }
 bool graphics_transition_map(int duration, const uint8_t* px, int w, int h, int vague)
 {
 	int mw = screen_w / 2, mh = screen_h / 2;
-	if (!frozen || duration < 1 || !C3D_TexInit(&map_tex, pow2(mw), pow2(mh), GPU_A8)) return crossfade(duration, false);
+	/* the mask goes in the frame's alpha, which a 16-bit frame hasn't got: crossfade instead */
+	if (!frozen || duration < 1 || frame_fmt != GPU_RGBA8 || !C3D_TexInit(&map_tex, pow2(mw), pow2(mh), GPU_A8)) return crossfade(duration, false);
 	u8* out = map_tex.data;
 	for (int y = 0; y < mh; y++)
 		for (int x = 0; x < mw; x++)

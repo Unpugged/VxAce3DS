@@ -626,7 +626,41 @@ module RPG
 
     def autorun? = @trigger == 1
     def parallel? = @trigger == 2
-    attr_accessor :id, :name, :trigger, :switch_id, :list
+    attr_accessor :id, :name, :trigger, :switch_id
+
+    # A very big CommonEvents.rvdata2 leaves each list in the file (marshal.c, "lazy lists"), and
+    # @lazy_list says which one; it's read here the first time it's needed.
+    def list
+      @list || (@lazy_list && LazyLists.fetch(@lazy_list))
+    end
+
+    def list=(list)
+      @lazy_list = nil
+      @list = list
+    end
+  end
+
+  # The lists read lately, newest last. The oldest are let go once they add up to more than
+  # BUDGET bytes in the file (about 4 times that once loaded); the newest always stays.
+  module LazyLists
+    BUDGET = 2 * 1024 * 1024
+    @cache = {}
+    @bytes = 0
+
+    def self.fetch(handle)
+      if (list = @cache.delete(handle))
+        @cache[handle] = list
+        return list
+      end
+      list = Marshal.__lazy_list(handle)
+      @cache[handle] = list
+      @bytes += Marshal.__lazy_size(handle)
+      while @bytes > BUDGET && @cache.size > 1
+        old, _ = @cache.shift
+        @bytes -= Marshal.__lazy_size(old)
+      end
+      list
+    end
   end
 
   class System

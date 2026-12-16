@@ -40,6 +40,8 @@ struct Drawable* rgss_viewport_drawable(mrb_state* mrb, mrb_value v);
 
 /* Marshal (marshal.c). */
 mrb_value rgss_marshal_load(mrb_state* mrb, mrb_value str);
+/* load_data of a big file: RPG::CommonEvent lists stay in the file until used (marshal.c). */
+mrb_value rgss_marshal_load_lazy(mrb_state* mrb, const char* path);
 mrb_value rgss_marshal_dump(mrb_state* mrb, mrb_value obj);
 
 /* Files (io.c): a whole file as a string (nil if unreadable); where writes go. */
@@ -55,6 +57,7 @@ typedef struct { int dim, xsize, ysize, zsize; int16_t* data; } RgssTable;
 /* nil gives NULL; anything but a Table raises. */
 RgssTable* rgss_table_get(mrb_state* mrb, mrb_value v);
 void rgss_init_marshal(mrb_state* mrb);
+void rgss_init_crypt(mrb_state* mrb);
 void rgss_init_json(mrb_state* mrb);
 void rgss_init_keyscript(mrb_state* mrb);
 void rgss_init_io(mrb_state* mrb);
