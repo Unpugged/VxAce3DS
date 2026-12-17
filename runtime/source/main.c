@@ -22,6 +22,7 @@
  * 12 MB: in the 64 MB memory mode the extra 8 MB starved the main heap (NoMemoryError in fix10),
  * and only ~6 MB of linear was in use. heap.c halves it if even this can't be had. */
 u32 __ctru_linear_heap_size = 12 * 1024 * 1024;   /* 64 MB mode; heap.c raises it with 124 MB */
+const u32 heap_big_linear = 32 * 1024 * 1024;
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;

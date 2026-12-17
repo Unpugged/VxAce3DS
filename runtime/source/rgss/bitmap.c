@@ -77,14 +77,15 @@ static size_t packed_bytes;
 /* One line on where memory has gone, for out-of-memory errors. */
 const char* bitmap_mem_report(void)
 {
-	static char buf[384];
+	static char buf[448];
 	struct mallinfo mi = mallinfo();
-	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB; system free %lu KB, heap mapped to %08lx, lowest page %08lx",
+	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB; system free %lu KB, heap up to %08lx, lowest page %08lx, %lu maps refused (first: %lu KB at %08lx, 0x%08lX)",
 		(unsigned)(mi.uordblks / 1024), (unsigned)(mi.arena / 1024),
 		(unsigned)(pagealloc_mapped() / 1024), (unsigned)(pagealloc_peak() / 1024),
 		(unsigned long)(linearSpaceFree() / 1024), live_count, (unsigned)(live_bytes / 1024),
 		packed_count, (unsigned)(packed_bytes / 1024), (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024),
-		(unsigned long)(OS_HEAP_AREA_BEGIN + heap_mapped()), (unsigned long)pagealloc_lowest());
+		(unsigned long)heap_top(), (unsigned long)pagealloc_lowest(), (unsigned long)heap_refused.count,
+		(unsigned long)(heap_refused.size / 1024), (unsigned long)heap_refused.start, (unsigned long)heap_refused.rc);
 	return buf;
 }
 
