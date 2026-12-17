@@ -17,6 +17,7 @@
 #include "log.h"
 #include "padart_bin.h"
 #include "rgss/graphics.h"
+#include "screenshot.h"
 #include "stb_truetype.h"
 #include "vlgothic_bin.h"
 
@@ -700,16 +701,17 @@ out:
 
 /* ---------------------------------------------------------------- corner buttons */
 
-/* Two buttons, one above the other, right of the loading banner's text. */
-static const Rect corner[2] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 } };
-static const char* const corner_name[2] = { "Controls", "Screen" };
+/* Three buttons, one above the other, right of the loading banner's text. */
+enum { CORNER_COUNT = 3 };
+static const Rect corner[CORNER_COUNT] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 }, { 236, 40, 82, 17 } };
+static const char* const corner_name[CORNER_COUNT] = { "Controls", "Screen", "Screenshot" };
 
 /* Straight to the screen, with the console's font: no memory needed. */
 void ctlpanel_draw_button(void)
 {
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const ConsoleFont* f = &consoleGetDefault()->font;
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < CORNER_COUNT; i++)
 	{
 		Rect c = corner[i];
 		for (int y = c.y; y < c.y + c.h; y++)
@@ -737,6 +739,12 @@ bool ctlpanel_update(void)
 	hidTouchRead(&t);
 	if (inside(corner[0], t.px, t.py)) run_panel(P_CONTROLS);
 	else if (inside(corner[1], t.px, t.py)) run_panel(P_SCREEN);
+	else if (inside(corner[2], t.px, t.py))
+	{
+		char name[64];
+		graphics_notice(screenshot_take(name, sizeof(name)) ? "Screenshot saved in rpgcia/screenshots"
+		                                                    : "Couldn't save the screenshot (see the log)", 3.0f);
+	}
 	else return false;
 	was_touching = true;
 	return true;

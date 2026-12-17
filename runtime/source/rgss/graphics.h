@@ -30,6 +30,8 @@ void graphics_resize_screen(int width, int height);
 void graphics_screen_rect(int size, int* x, int* y, int* w, int* h);
 /* Presents the last frame again, e.g. after the screen size changed while the game is paused. */
 void graphics_reshow(void);
+/* Waits until the frame being drawn is finished and on the screen; nothing is drawn meanwhile. */
+void graphics_wait_idle(void);
 int graphics_brightness(void);
 void graphics_set_brightness(int value);
 

@@ -882,6 +882,14 @@ static void finish_frame(void)   /* wait until the GPU has drawn the last frame 
 	C3D_FrameEnd(0);
 }
 
+void graphics_wait_idle(void)
+{
+	finish_frame();
+	/* The screen takes the new buffer at the next VBlank. */
+	gspWaitForVBlank();
+	gspWaitForVBlank();
+}
+
 void graphics_snap(uint8_t* px)
 {
 	if (!frozen) finish_frame();

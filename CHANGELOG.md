@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Screenshot button on the bottom screen (branch `screenshot`, not tested on hardware): saves what the top
+  screen shows as a BMP in `sd:/rpgcia/screenshots`, read from the buffer the screen is showing, with no redraw.
+
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
   files play.
