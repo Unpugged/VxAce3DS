@@ -32,7 +32,7 @@ void mrb_compat_cache_stats(unsigned* hits, unsigned* misses, uint64_t* compile_
 #define TEXT_Y   40
 #define BAR_X    16
 #define BAR_Y    56
-#define BAR_W    288
+#define BAR_W    212   /* the Screenshot button is right of it (ctlpanel.c) */
 #define BAR_H    12
 #define RULE_Y   76
 
