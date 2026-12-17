@@ -5,8 +5,9 @@
 /*
  * Button mapping: what each 3DS button looks like to the game.
  *
- * The game is shown either a keyboard (GetKeyboardState, GetAsyncKeyState and RGSS3's own Input) or
- * an Xbox controller (XInput, and RGSS3's Input with its usual gamepad layout). Each has its own map,
+ * The game is shown either a keyboard (VX Ace: GetKeyboardState, GetAsyncKeyState and RGSS3's own Input;
+ * MV: keydown and keyup events) or an Xbox controller (VX Ace: XInput, and RGSS3's Input with its usual
+ * gamepad layout; MV: navigator.getGamepads). Each has its own map,
  * from a target (a key or a controller input) to the set of 3DS buttons that hold it down, so one
  * button can do two things and two buttons can do the same thing.
  *
@@ -80,6 +81,8 @@ const char* button_name(int button);         /* "Circle Pad up" */
 const char* button_short_name(int button);   /* "ZL"; directions are drawn as arrows instead */
 /* Buttons held right now, as a set. Directions count past half way. */
 u32 buttons_held(void);
+/* Whether the bottom screen is touched, and where. */
+bool controls_touch(int* x, int* y);
 
 /* Reads the buttons and works out what the game sees. Call after hidScanInput. */
 void controls_update(void);

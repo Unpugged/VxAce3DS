@@ -4,7 +4,6 @@
  * changes, so it costs no GPU time and nothing at all while it's closed. All of its memory is
  * allocated when it opens and freed when it closes. */
 #include "ctlpanel.h"
-#include "worker.h"
 
 #include <3ds.h>
 #include <stdarg.h>
@@ -13,13 +12,12 @@
 #include <string.h>
 
 #include "controls.h"
+#include "host.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "padart_bin.h"
-#include "rgss/graphics.h"
 #include "screenshot.h"
 #include "stb_truetype.h"
-#include "vlgothic_bin.h"
 
 #define W 320
 #define H 240
@@ -112,7 +110,7 @@ static int font_up[F_COUNT];
 static bool text_open(void)
 {
 	glyphs = calloc(F_COUNT, sizeof(*glyphs));
-	if (!glyphs || !stbtt_InitFont(&font, vlgothic_bin, stbtt_GetFontOffsetForIndex(vlgothic_bin, 0))) return false;
+	if (!glyphs || !stbtt_InitFont(&font, host_font, stbtt_GetFontOffsetForIndex(host_font, 0))) return false;
 	for (int f = 0; f < F_COUNT; f++)
 	{
 		int x0, y0, x1, y1;
@@ -635,7 +633,7 @@ typedef enum { P_CONTROLS, P_SCREEN } Panel;
 
 static void run_panel(Panel which)
 {
-	worker_wait();   /* aptMainLoop below may hand the GPU to the HOME Menu */
+	host_pause(true);
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const size_t size = W * H * sizeof(u16);
 	/* GPU memory has room to spare; the main heap may not. */
@@ -676,14 +674,13 @@ static void run_panel(Panel which)
 		for (int b = 0; b < BTN_COUNT; b++)
 			if ((pressed & BIT(b)) && which == P_CONTROLS) { on_button(b); redraw = true; break; }
 
-		touchPosition t;
-		hidTouchRead(&t);
-		bool touch = (hidKeysHeld() & KEY_TOUCH) != 0;
+		int tx = 0, ty = 0;
+		bool touch = controls_touch(&tx, &ty);
 		bool tap = touch && !touching;
 		touching = touch;
 		if (!tap) continue;
 		redraw = true;
-		if (!(which == P_SCREEN ? on_screen_tap(t.px, t.py) : on_tap(t.px, t.py))) break;
+		if (!(which == P_SCREEN ? on_screen_tap(tx, ty) : on_tap(tx, ty))) break;
 	}
 	if (changed) controls_save();
 	controls_ignore_held();
@@ -697,6 +694,7 @@ out:
 	linearFree(saved);
 	linearFree(canvas);
 	canvas = NULL;
+	host_pause(false);
 }
 
 /* ---------------------------------------------------------------- corner buttons */
@@ -733,14 +731,13 @@ void ctlpanel_draw_button(void)
 bool ctlpanel_update(void)
 {
 	static bool was_touching;
-	bool touch = (hidKeysHeld() & KEY_TOUCH) != 0, tap = touch && !was_touching;
+	int x = 0, y = 0;
+	bool touch = controls_touch(&x, &y), tap = touch && !was_touching;
 	was_touching = touch;
 	if (!tap) return false;
-	touchPosition t;
-	hidTouchRead(&t);
-	if (inside(corner[0], t.px, t.py)) run_panel(P_CONTROLS);
-	else if (inside(corner[1], t.px, t.py)) run_panel(P_SCREEN);
-	else if (inside(corner[2], t.px, t.py))
+	if (inside(corner[0], x, y)) run_panel(P_CONTROLS);
+	else if (inside(corner[1], x, y)) run_panel(P_SCREEN);
+	else if (inside(corner[2], x, y))
 	{
 		char name[64];
 		graphics_notice(screenshot_take(name, sizeof(name)) ? "Screenshot saved in rpgcia/screenshots"

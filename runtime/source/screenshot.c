@@ -9,9 +9,9 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "host.h"
 #include "log.h"
 #include "savepath.h"
-#include "rgss/graphics.h"
 
 #define SHOT_DIR "sdmc:/rpgcia/screenshots"
 

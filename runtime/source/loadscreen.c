@@ -4,7 +4,7 @@
  * thread redraws the elapsed time and a progress bar a few times a second, writing pixels straight
  * into the banner's part of the framebuffer; it never touches console state, so it can't race with
  * the log. The bar's length comes from how long the previous launch of this game took to load
- * (sdmc:/rpgcia/vxace3ds/loadtime-<title id>.txt); the first launch shows a sliding block instead.
+ * (loadtime-<title id>.txt in HOST_DIR); the first launch shows a sliding block instead.
  *
  * Cost: one 4 KB thread stack and a few statics, and the thread exits once loading is done. */
 
@@ -13,16 +13,15 @@
 #include <string.h>
 
 #include "ctlpanel.h"
+#include "host.h"
 #include "loadscreen.h"
 #include "log.h"
-#include "prof.h"
 
 #ifdef HAVE_MRUBY
+#include "prof.h"
 #include "rgss/ruby.h"
 void mrb_compat_cache_stats(unsigned* hits, unsigned* misses, uint64_t* compile_ms, uint64_t* load_ms);
 #endif
-
-#define LOADTIME_DIR "sdmc:/rpgcia/vxace3ds"
 
 /* Loading counts as done once the game runs this many frames in a row, each quickly. */
 #define DONE_FRAMES   60
@@ -178,7 +177,7 @@ void loadscreen_start(void)
 
 	u64 tid = 0;
 	APT_GetProgramID(&tid);
-	snprintf(time_path, sizeof(time_path), LOADTIME_DIR "/loadtime-%016llX.txt", tid);
+	snprintf(time_path, sizeof(time_path), HOST_DIR "/loadtime-%016llX.txt", tid);
 	LightLock_Init(&draw_lock);
 	expected_ms = 0;
 	FILE* f = fopen(time_path, "r");
@@ -210,16 +209,11 @@ static void stop_thread(void)
 	thread = NULL;
 }
 
-void loadscreen_frame(double script_ms)
+static void finish(u64 at)
 {
-	if (!active) return;
-	if (script_ms >= FAST_FRAME_MS) { fast_frames = 0; return; }
-	if (fast_frames++ == 0) streak_start = osGetTime();
-	if (fast_frames < DONE_FRAMES) return;
-
 	active = false;
 	stop_thread();
-	u64 took = streak_start - t_start;
+	u64 took = at - t_start;
 	if (took < 1000) took = 1000;
 	draw(took);
 	fill(banner.frameBuffer, 0, 0, 232, TEXT_Y, COL_BG);
@@ -239,6 +233,16 @@ void loadscreen_frame(double script_ms)
 	FILE* f = fopen(time_path, "w");
 	if (f) { fprintf(f, "%llu\n", (unsigned long long)took); fclose(f); }
 }
+
+void loadscreen_frame(double script_ms)
+{
+	if (!active) return;
+	if (script_ms >= FAST_FRAME_MS) { fast_frames = 0; return; }
+	if (fast_frames++ == 0) streak_start = osGetTime();
+	if (fast_frames >= DONE_FRAMES) finish(streak_start);
+}
+
+void loadscreen_done(void) { if (active) finish(osGetTime()); }
 
 void loadscreen_pause(bool on)
 {

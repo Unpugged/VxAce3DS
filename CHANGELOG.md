@@ -5,6 +5,10 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- The bottom screen (Controls, Screen, Screenshot, loading bar) is now the same code as in RpgMV3DS: `controls`,
+  `ctlpanel`, `loadscreen` and `screenshot`, with this engine's own parts in `host.h`. Every build has all three
+  buttons. The Sharp switch (branch `wide-top`) is not part of it: on hardware only half the picture shows.
+- Test hook: `autoinput.txt` can tap the bottom screen (`<seconds> TOUCH <x> <y>`).
 - Screenshot button on the bottom screen (branch `screenshot`, not tested on hardware): saves what the top
   screen shows as a BMP in `sd:/rpgcia/screenshots`, read from the buffer the screen is showing, with no redraw.
 
