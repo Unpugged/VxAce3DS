@@ -701,9 +701,10 @@ out:
 
 /* ---------------------------------------------------------------- corner buttons */
 
-/* Three buttons, one above the other, right of the loading banner's text. */
+/* Two buttons, one above the other, right of the loading banner's text, and a third right of its
+ * progress bar (loadscreen.c keeps the status line above it and the bar left of it). */
 enum { CORNER_COUNT = 3 };
-static const Rect corner[CORNER_COUNT] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 }, { 236, 40, 82, 17 } };
+static const Rect corner[CORNER_COUNT] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 }, { 236, 54, 82, 17 } };
 static const char* const corner_name[CORNER_COUNT] = { "Controls", "Screen", "Screenshot" };
 
 /* Straight to the screen, with the console's font: no memory needed. */
