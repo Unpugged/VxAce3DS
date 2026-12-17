@@ -8,7 +8,16 @@
 param([string]$Cia = "", [Parameter(Mandatory)][string]$Title, [int]$Seconds = 300, [string]$Until = "Script error", [int]$Tail = 80, [int[]]$ShotAt = @(), [string]$ShotName = "shot")
 
 $azahar = "C:\Modding\3ds\Azahar\azahar.exe"
-$log = "$env:APPDATA\Azahar\sdmc\rpgcia\vxace3ds\log.txt"
+$logs = "$env:APPDATA\Azahar\sdmc\rpgcia\logs"
+# The runtime logs to rpgcia\logs\<build label>\log.txt. This run's log is the newest one written since
+# the start by this engine (another agent's run may be writing its own).
+function Find-RunLog([datetime]$Since) {
+    Get-ChildItem "$logs\*\log.txt" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $Since } |
+        Sort-Object LastWriteTime -Descending |
+        Where-Object { (Get-Content $_.FullName -TotalCount 2) -match 'VxAce3DS runtime' } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+$log = $null
 $appGlob = "$env:APPDATA\Azahar\sdmc\Nintendo 3DS\*\*\title\00040000\$Title\content\*.app"
 
 Add-Type @"
@@ -95,10 +104,9 @@ try {
     }
     $app = Get-ChildItem $appGlob -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $app) { "Title $Title isn't installed in Azahar."; exit 1 }
-    Remove-Item $log -ErrorAction SilentlyContinue
+    $start = Get-Date
     $proc = Start-Process $azahar -ArgumentList "`"$($app.FullName)`"" -WindowStyle Hidden -PassThru
     $mine += $proc
-    $start = Get-Date
     $shots = [System.Collections.ArrayList]@($ShotAt)
     while (((Get-Date) - $start).TotalSeconds -lt $Seconds -and -not $proc.HasExited) {
         $t = ((Get-Date) - $start).TotalSeconds
@@ -111,7 +119,8 @@ try {
         [void][AzWinVxRun]::HideAll($proc.Id)
         Start-Sleep -Milliseconds 500
         if ($shots.Count -gt 0) { continue }
-        if ($Until -and (Test-Path $log) -and (Select-String -Path $log -Pattern $Until -SimpleMatch -Quiet)) { break }
+        if (-not $log) { $log = Find-RunLog $start }
+        if ($Until -and $log -and (Select-String -Path $log -Pattern $Until -SimpleMatch -Quiet)) { break }
     }
     if ($proc.HasExited) { "Azahar exited by itself (code $($proc.ExitCode)) - possibly closed by another script." }
     "Ran for $([int]((Get-Date) - $start).TotalSeconds) s."
@@ -119,4 +128,5 @@ try {
 finally {
     foreach ($p in $mine) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
 }
-if (Test-Path $log) { Get-Content $log -Tail $Tail } else { "No runtime log: see $env:APPDATA\Azahar\log\azahar_log.txt" }
+if (-not $log -and $start) { $log = Find-RunLog $start }
+if ($log) { "Log: $log"; Get-Content $log -Tail $Tail } else { "No runtime log: see $env:APPDATA\Azahar\log\azahar_log.txt" }
