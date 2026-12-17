@@ -167,7 +167,7 @@ void loadscreen_start(void)
 	log_flush();
 	consoleSelect(&banner);
 	printf("\x1b[2J");
-	/* Short lines: the Controls and Screen buttons are on the right. */
+	/* Short lines: the Controls, Screen and Screenshot buttons are on the right. */
 	printf(" Loading all the files into\n");
 	printf(" memory. This will take a\n");
 	printf(" while, go grab a snack or\n");

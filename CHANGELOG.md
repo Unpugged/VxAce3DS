@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Screenshot button on the bottom screen (branch `screenshot`, not tested on hardware): saves what the top
+  screen shows as a BMP in `sd:/rpgcia/screenshots`, read from the buffer the screen is showing, with no redraw.
+
 Princess & Conquest (branch `pnc`, reaches its title screen and a new game in the emulator; not tested on hardware):
 
 - Methods with up to 1023 local variables compile (mruby allowed 255).
