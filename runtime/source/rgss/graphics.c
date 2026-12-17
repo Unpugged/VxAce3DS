@@ -39,6 +39,7 @@ static C3D_Tex game_tex, frozen_tex;
 static GPU_TEXCOLOR frame_fmt = GPU_RGBA8;   /* GPU_RGB565 when a 32-bit frame doesn't fit in VRAM */
 static C3D_RenderTarget* game_target;
 static int tex_w, tex_h;
+static int target_h;   /* rows of the frame textures that exist and are drawn to; tex_h is only how the GPU counts */
 static bool targets_ready, frozen;
 static C3D_Tex map_tex;   /* a running transition's picture, as alpha, at half the screen's size */
 static float map_vague;
@@ -99,34 +100,51 @@ static void destroy_targets(void)
 	targets_ready = false;
 }
 
+/* A texture of which only the first target_h rows have memory. Nothing may sample below them. */
+static bool frame_tex_init(C3D_Tex* tex, GPU_TEXCOLOR fmt, bool vram)
+{
+	size_t size = (size_t)tex_w * target_h * (fmt == GPU_RGBA8 ? 4 : 2);
+	void* data = vram ? vramAlloc(size) : linearAlloc(size);
+	if (!data) return false;
+	memset(tex, 0, sizeof(*tex));
+	tex->data = data;
+	tex->fmt = fmt;
+	tex->size = size;
+	tex->width = (u16)tex_w;
+	tex->height = (u16)tex_h;
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	return true;
+}
+
 static bool create_targets(void)
 {
 	tex_w = pow2(screen_w);
 	tex_h = pow2(screen_h);
+	/* Only as tall as the game, plus a few rows for the filter at the edge. This saves memory, and a New 3DS
+	 * drew nothing in the top 128 rows of an 800x608 game when its target was the whole 1024x1024 texture. */
+	target_h = (screen_h + 15) & ~7;
+	if (target_h > tex_h) target_h = tex_h;
 	/* Render targets must live in VRAM. The frozen copy is only sampled, so ordinary memory
 	 * does (VRAM is just 6 MB); freeze fills it with a straight copy of the finished frame. */
 	frame_fmt = GPU_RGBA8;
-	if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGBA8))
+	if (!frame_tex_init(&game_tex, GPU_RGBA8, true))
 	{
-		/* A screen above 512 px in either direction (800x608 and so on) needs a 1024x1024 texture: 4 MB at
-		 * 32 bits, more than VRAM has left. At 16 bits it's 2 MB, the size a 640x480 game uses. The frame is
-		 * shown scaled down on the 400x240 top screen, so the lost color depth barely shows. */
-		if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGB565))
+		/* VRAM is two banks of 3 MB, so a screen above about 1024x700 doesn't fit at 32 bits. The frame is
+		 * shown scaled down on the 400x240 top screen, where the colour depth lost at 16 barely shows. */
+		if (!frame_tex_init(&game_tex, GPU_RGB565, true))
 		{
-			log_printf("No VRAM for a %dx%d frame texture\n", tex_w, tex_h);
+			log_printf("No VRAM for a %dx%d frame texture\n", tex_w, target_h);
 			return false;
 		}
 		frame_fmt = GPU_RGB565;
-		log_printf("Screen %dx%d: 16-bit frame texture (no VRAM for 32 bits)\n", screen_w, screen_h);
 	}
-	if (!C3D_TexInit(&frozen_tex, tex_w, tex_h, frame_fmt))
+	log_printf("Screen %dx%d: %d-bit frame texture, %dx%d at %p\n", screen_w, screen_h, frame_fmt == GPU_RGBA8 ? 32 : 16, tex_w, target_h, game_tex.data);
+	if (!frame_tex_init(&frozen_tex, frame_fmt, false))
 	{
 		log_printf("No memory for the frozen-frame texture\n");
 		C3D_TexDelete(&game_tex);
 		return false;
 	}
-	C3D_TexSetFilter(&game_tex, GPU_LINEAR, GPU_LINEAR);
-	C3D_TexSetFilter(&frozen_tex, GPU_LINEAR, GPU_LINEAR);
 	game_target = C3D_RenderTargetCreateFromTex(&game_tex, GPU_TEXFACE_2D, 0, -1);
 	if (!game_target)
 	{
@@ -135,6 +153,7 @@ static bool create_targets(void)
 		C3D_TexDelete(&frozen_tex);
 		return false;
 	}
+	game_target->frameBuf.height = (u16)target_h;
 	targets_ready = true;
 	return true;
 }
@@ -470,7 +489,7 @@ static void gpu_quad(const Quad* q, const Clip* clip)
 	{
 		if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1) return;
 		C2D_Flush();
-		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)clip->x0, (u32)(tex_h - clip->y1), (u32)clip->x1, (u32)(tex_h - clip->y0));
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)clip->x0, (u32)(target_h - clip->y1), (u32)clip->x1, (u32)(target_h - clip->y0));
 	}
 	C2D_DrawImage(img, &p, &tint);
 	if (tone_stale)
@@ -498,7 +517,8 @@ static bool gpu_has_room(void)
 
 static void gpu_list(void)
 {
-	C2D_TargetClear(game_target, BLACK);
+	/* citro2d puts the colour in RGBA8's order whatever the target's format; BLACK would be blue in RGB565. */
+	C2D_TargetClear(game_target, frame_fmt == GPU_RGBA8 ? BLACK : 0);
 	C2D_SceneBegin(game_target);
 	gpu_blend(0);
 	Clip clip = { 0, 0, 0, 0 };

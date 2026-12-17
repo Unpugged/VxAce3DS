@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Princess & Conquest's blue area (hardware): the frame is now drawn into a target only as tall as the game (800x608:
+  1024x616, not 1024x1024, where a New 3DS drew nothing in the top 128 rows). It fits in VRAM at 32 bits too, so the
+  16-bit frame is only a fallback, and that one now clears to black instead of blue.
 - Memory on hardware: no big block was ever mapped below `0x0E000000` there, in any game, while the emulator does it
   freely. Most likely the 3DS refuses a range that crosses that address. The allocator now maps such a range in two
   calls, so big pictures no longer end up in the ordinary heap, where they left 25-32 MB of unusable gaps. The log
