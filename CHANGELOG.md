@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Each build logs to its own folder, `sd:/rpgcia/logs/<build label>/` (`log.txt` and `profile.txt`), so several
+  games can be tested in a row and copied off together. The three launches before the last one are kept
+  as `log-1.txt` (newest) to `log-3.txt`. Before, every game wrote `sd:/rpgcia/vxace3ds/log.txt`.
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
   files play.
