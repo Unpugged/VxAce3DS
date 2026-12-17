@@ -30,6 +30,9 @@ Princess & Conquest (branch `pnc`, reaches its title screen and a new game in th
 - `runtime/tools/run_cia.ps1` stops only the Azahar it started and leaves Azahar's settings alone, so it can run
   next to other emulator runs; it can take screenshots of the Azahar window.
 
+- Each build logs to its own folder, `sd:/rpgcia/logs/<build label>/` (`log.txt` and `profile.txt`), so several
+  games can be tested in a row and copied off together. The three launches before the last one are kept
+  as `log-1.txt` (newest) to `log-3.txt`. Before, every game wrote `sd:/rpgcia/vxace3ds/log.txt`.
 - Screen button: fit, widen or stretch the game picture on the top screen (not tested on hardware yet).
 - BLACK SOULS II fits in memory: one address range for the heap, big PNGs read row by row, 24/32-bit WAV
   files play.
