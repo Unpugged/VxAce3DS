@@ -5,6 +5,9 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Branch counts (`runtime/pgo`) recorded again, in LonaRPG: since the 24-bit jumps for Princess & Conquest the interpreter's
+  main loop no longer matched the old ones and was compiled without them. Same speed in Azahar, which doesn't count cache
+  misses; not measured on hardware.
 - LonaRPG's freezes in fights (hardware: 2-3 s each). Every hit can make the game put a whole character sheet together
   again from 6-10 sheets of 1.5 MB. `Bitmap#blt` did two 64-bit divisions per pixel even at the original size, and the
   sheets had to be read from the SD card again each time. Now (`blit.c`): no division per pixel, transparent parts are
