@@ -173,6 +173,34 @@ static Bitmap* oldest_evictable(int level)
  * together from 6-10 sheets of 1.5 MB, which pack about 27 to 1), and a packed
  * picture can be drawn onto another as it is, passing over the transparent runs (blit.c). */
 
+/* Moves a packed copy to where the allocator would put it now (the smallest gap that holds it, high up); if
+ * only_up, only to a higher address. Small copies live in the heap and stay. Returns whether it moved. */
+static bool move_packed(Bitmap* b, bool only_up)
+{
+	if (b->packed_size < 128 * 1024) return false;
+	uint32_t* p = malloc(b->packed_size);
+	if (!p) return false;
+	if (only_up && (uintptr_t)p < (uintptr_t)b->packed) { free(p); return false; }
+	memcpy(p, b->packed, b->packed_size);
+	free(b->packed);
+	b->packed = p;
+	return true;
+}
+
+/* Gathers the packed copies at the top, so the free addresses below join up. Nothing may be holding a pointer
+ * to one, which holds wherever memory is allocated: composite() fetches its own last. */
+static int gather_packed(void)
+{
+	int moved = 0;
+	for (int pass = 0, before = -1; pass < 8 && moved != before; pass++)
+	{
+		before = moved;
+		for (Bitmap* b = all_bitmaps; b; b = b->next)
+			if (b->packed && move_packed(b, true)) moved++;
+	}
+	return moved;
+}
+
 /* Packs b's pixels if that saves enough (more is asked of pictures that could be read from their file instead).
  * Returns the bytes freed. */
 static size_t pack_bitmap(Bitmap* b)
@@ -181,7 +209,9 @@ static size_t pack_bitmap(Bitmap* b)
 	size_t words = pack_px((const uint32_t*)b->px, n, NULL);
 	if (words * 4 > n * 4 / (b->src ? 5 : 2)) { b->no_pack = true; return 0; }
 	/* In its own buffer: this runs when there's no memory to be had. Then that shrinks; if the rest won't move to a
-	 * smaller block, the pages after the first 128 KB still go (pagealloc.c shrinks big blocks where they are). */
+	 * smaller block, the pages after the first 128 KB still go (pagealloc.c shrinks big blocks where they are).
+	 * That makes room to move the copy into a gap of its size: left where it is, it would split the free addresses,
+	 * and dozens of those leave no room for a big picture. */
 	uint32_t* p = (uint32_t*)b->px;
 	b->px = NULL;
 	live_count--;
@@ -191,6 +221,7 @@ static size_t pack_bitmap(Bitmap* b)
 	if (!q && words * 4 < 128 * 1024 && n * 4 > 128 * 1024) q = realloc(p, 128 * 1024);
 	b->packed = q ? q : p;
 	b->packed_size = words * 4;
+	move_packed(b, false);
 	packed_count++;
 	packed_bytes += words * 4;
 	return n * 4 - words * 4;
@@ -289,7 +320,17 @@ done:
 			log_printf("Evicted %d bitmaps' pixels, packed %d (%u KB; so far %d evicted, %d unpacked again, %d read again): %s\n", n, packed,
 				(unsigned)(freed / 1024), evicted_count, unpack_count, reload_count, bitmap_mem_report());
 	}
-	return freed > 0;
+	/* Enough memory may still be in pieces too small for `need`. */
+	int moved = 0;
+	if (!need || !pagealloc_free_run(OS_HEAP_AREA_BEGIN, need + 4096))
+	{
+		moved = gather_packed();
+		static int said;
+		if (moved && said++ < 50)
+			log_printf("Gathered packed pictures (%d moves); room for %u KB in one piece: %s\n", moved, (unsigned)(need / 1024),
+				need && pagealloc_free_run(OS_HEAP_AREA_BEGIN, need + 4096) ? "yes" : need ? "no" : "not asked");
+	}
+	return freed > 0 || moved > 0;
 }
 
 /* Whether a failed stbi_load may have run out of memory. Some of stb's allocation failures (inside
@@ -669,6 +710,8 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 {
 	if (!restore_px(b))
 	{
+		static int said;
+		if (said++ < 20) log_printf("Couldn't bring back a %dx%d picture (%s, %s): %s\n", b->width, b->height, b->src ? b->src : "drawn by the game", b->packed ? "packed" : "not packed", bitmap_mem_report());
 		rgss_warn_once("couldn't reload an evicted image (shown magenta)");
 		t->failed_at = draw_frame;
 		return;
