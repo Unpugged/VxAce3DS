@@ -45,7 +45,7 @@ typedef struct Bitmap
 	int ink_x0, ink_y0, ink_x1, ink_y1;   /* everything outside this area is transparent */
 	bool no_pack;        /* packing didn't pay off; cleared when the pixels change */
 	char* src;           /* file the pixels came from, while they are unmodified (they can be reloaded) */
-	uint32_t* packed;    /* run-length-encoded pixels of an evicted bitmap with no file to reload */
+	uint32_t* packed;    /* run-length-encoded copy of the pixels: of an evicted bitmap, or of one from a file */
 	size_t packed_size;  /* bytes */
 	struct Bitmap *prev, *next;   /* all bitmaps holding resources */
 	unsigned last_use;   /* when the CPU pixels were last needed (eviction drops the oldest first) */

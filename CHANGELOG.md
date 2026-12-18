@@ -5,6 +5,14 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- LonaRPG's freezes in fights (hardware: 2-3 s each). Every hit can make the game put a whole character sheet together
+  again from 6-10 sheets of 1.5 MB. `Bitmap#blt` did two 64-bit divisions per pixel even at the original size, and the
+  sheets had to be read from the SD card again each time. Now (`blit.c`): no division per pixel, transparent parts are
+  passed over, sheets dropped for lack of memory are kept packed (about 27 to 1) and drawn straight from that. Packing
+  happens in the picture's own buffer, so it works with no memory left. Same pixels as before in 33,000 random copies.
+  In Azahar the title's town is built in 30 s instead of 96.
+- When memory is short, small PNGs are read row by row too (faster readers are used otherwise), and only as much is
+  given up as the picture needs.
 - Princess & Conquest's blue area (hardware): the frame is now drawn into a target only as tall as the game (800x608:
   1024x616, not 1024x1024, where a New 3DS drew nothing in the top 128 rows). It fits in VRAM at 32 bits too, so the
   16-bit frame is only a fallback, and that one now clears to black instead of blue.

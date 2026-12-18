@@ -332,7 +332,21 @@ static void inflate_rows(Png* p)
 
 /* ---------------------------------------------------------------- the file */
 
-uint8_t* png_load(const char* path, int* w, int* h, int* oom, long min_pixels)
+bool png_size(const char* path, int* w, int* h)
+{
+	FILE* f = fopen(path, "rb");
+	if (!f) return false;
+	uint8_t b[24];
+	setvbuf(f, NULL, _IONBF, 0);
+	bool ok = fread(b, 1, 24, f) == 24 && !memcmp(b, "\x89PNG\r\n\x1a\n", 8) && !memcmp(b + 12, "IHDR", 4);
+	fclose(f);
+	if (!ok || be32(b + 16) - 1 >= 16384 || be32(b + 20) - 1 >= 16384) return false;
+	*w = (int)be32(b + 16);
+	*h = (int)be32(b + 20);
+	return true;
+}
+
+uint8_t* png_load(const char* path, int* w, int* h, int* oom)
 {
 	*oom = 0;
 	FILE* f = fopen(path, "rb");
@@ -346,7 +360,7 @@ uint8_t* png_load(const char* path, int* w, int* h, int* oom, long min_pixels)
 	if (type == 3 ? depth > 8 : depth != 8) goto done;
 	if (type != 0 && type != 2 && type != 3 && type != 4 && type != 6) goto done;
 	uint32_t width = be32(b + 16), height = be32(b + 20);
-	if (!width || !height || width > 16384 || height > 16384 || (long long)width * height < min_pixels) goto done;
+	if (!width || !height || width > 16384 || height > 16384) goto done;
 
 	*oom = 1;
 	p = malloc(sizeof(Png));
