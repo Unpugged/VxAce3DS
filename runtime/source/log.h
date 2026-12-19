@@ -12,6 +12,9 @@ bool log_init(const char* label);
 void log_path(char* out, size_t size, const char* name);
 void log_exit(void);
 void log_flush(void);
+/* Notes the next step of closing the game and writes it to the SD card at once: after a crash, the last such line is
+ * the step that didn't finish. */
+void log_closing(const char* step);
 /* Draw what has been logged on the bottom screen; does nothing if it was drawn a moment ago. */
 void log_screen_update(void);
 /* Off: the log leaves the bottom screen alone (the controls panel is using it). */

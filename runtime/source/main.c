@@ -155,18 +155,25 @@ int main(int argc, char** argv)
 		loadscreen_start();
 		prof_init();
 		ruby_run();
+		log_closing("profiler");
 		prof_exit();
+		log_closing("loading screen");
 		loadscreen_stop();
+		log_closing("helper threads");
 		worker_exit();
+		log_closing("sound");
 		audio_shutdown();
 		if (aptMainLoop()) wait_for_button();
 #else
 		test_shell();
 #endif
+		log_closing("graphics");
 		graphics_exit();
 	}
 
+	log_closing("game files");
 	if (R_SUCCEEDED(rc)) romfsExit();
+	log_closing("all done but the screens and giving back the memory");
 	log_exit();
 	gfxExit();
 	return 0;

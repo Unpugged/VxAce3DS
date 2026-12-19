@@ -458,6 +458,7 @@ void ruby_run(void)
 	if (mrb->exc) report_exception(mrb);
 	mrb_load_string(mrb, "while $__vx_at_exit && (b = $__vx_at_exit.pop); b.call; end");   /* Kernel#at_exit */
 	if (mrb->exc) report_exception(mrb);
+	log_closing("Ruby");
 	mrb_close(mrb);
 }
 

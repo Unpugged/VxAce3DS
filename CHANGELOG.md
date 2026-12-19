@@ -12,6 +12,8 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
     Methods of up to 30000 bytes of bytecode are compiled, instead of 6000.
   - Hashes with arrays as keys, like RPG Maker's self switches, compare them without a method call per element (mruby).
   - `Array#include?` is in C, and `Array#each` is written so that it compiles better.
+- The log names each step of closing the game before it starts, to find the crash on closing from the HOME Menu (Princess &
+  Conquest, hardware).
 - For tests: `test.rb` next to `log.txt` runs once when the game's main loop starts; `run_cia.ps1 -Until` takes a pattern.
 - Map zoom: a slider in the Screen panel makes the map bigger around the player, up to one game pixel per screen pixel,
   while windows, pictures and counters stay whole. Off by default, kept per game (`rgss/zoom.c`). It also draws less:

@@ -127,6 +127,12 @@ bool log_init(const char* label)
 	return log_file != NULL;
 }
 
+void log_closing(const char* step)
+{
+	log_printf("Closing: %s\n", step);
+	if (log_file) fflush(log_file);
+}
+
 void log_exit(void)
 {
 	if (log_file) fclose(log_file);
