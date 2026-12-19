@@ -164,6 +164,12 @@ define on the wrong one of the two classes.
 (`mpz_add_int` always set the sign when the number got a digit longer), and adding or subtracting -2**31 went wrong.
 Upstream bug, worth reporting.
 
+### Arrays as hash keys
+
+`mrb_ary_eql_plain` and `ary_compare_plain` (`src/array.c`), used by `mrb_eql` (`src/object.c`), `Array#==` and `Array#eql?`: arrays that
+hold only integers, symbols, strings, true, false and nil are compared without calling a method for every element. `mrb_equal`
+doesn't call one to find that two integers or symbols differ.
+
 `source/ruby/05_collections.rb` belongs with the method calls above: Array and Hash iterators that upstream only has in Enumerable, where
 every element costs a temporary array.
 

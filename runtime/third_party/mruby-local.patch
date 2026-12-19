@@ -106,10 +106,18 @@ index 33c0b90..59cdd5e 100644
  /* ROM table entry: 3rd param is MRB_ARGS_*() optionally OR'd with MRB_MT_PRIVATE. */
  #define MRB_MT_ENTRY(fn, sym, flags) \
 diff --git a/include/mruby/internal.h b/include/mruby/internal.h
-index d61f580..2004303 100644
+index d61f580..d48f5d5 100644
 --- a/include/mruby/internal.h
 +++ b/include/mruby/internal.h
-@@ -38,6 +38,7 @@ void mrb_ci_svar_set(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, st
+@@ -9,6 +9,7 @@
+ 
+ #ifdef MRUBY_ARRAY_H
+ void mrb_ary_decref(mrb_state*, mrb_shared_array*);
++mrb_bool mrb_ary_eql_plain(mrb_state *mrb, mrb_value ary1, mrb_value ary2, mrb_bool *eql);
+ mrb_value mrb_ary_subseq(mrb_state *mrb, mrb_value ary, mrb_int beg, mrb_int len);
+ #endif
+ 
+@@ -38,6 +39,7 @@ void mrb_ci_svar_set(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, st
  void mrb_svars_reserve(mrb_state *mrb, struct mrb_context *c);
  
  #ifdef MRUBY_CLASS_H
@@ -117,7 +125,7 @@ index d61f580..2004303 100644
  struct RClass *mrb_vm_define_class(mrb_state*, mrb_value, mrb_value, mrb_sym);
  struct RClass *mrb_vm_define_module(mrb_state*, mrb_value, mrb_sym);
  mrb_value mrb_instance_new(mrb_state *mrb, mrb_value cv);
-@@ -87,6 +88,7 @@ mrb_value mrb_get_backtrace(mrb_state *mrb);
+@@ -87,6 +89,7 @@ mrb_value mrb_get_backtrace(mrb_state *mrb);
  void mrb_exc_mesg_set(mrb_state *mrb, struct RException *exc, mrb_value mesg);
  mrb_value mrb_exc_mesg_get(mrb_state *mrb, struct RException *exc);
  mrb_value mrb_f_raise(mrb_state*, mrb_value);
@@ -125,7 +133,7 @@ index d61f580..2004303 100644
  mrb_value mrb_make_exception(mrb_state *mrb, mrb_value exc, mrb_value mesg);
  mrb_value mrb_exc_get_output(mrb_state *mrb, struct RObject *exc);
  
-@@ -632,6 +634,20 @@ void mrb_uni_case_unfold_range(uint32_t lo, uint32_t hi,
+@@ -632,6 +635,20 @@ void mrb_uni_case_unfold_range(uint32_t lo, uint32_t hi,
  
  /* attr accessor bodies (class.c); the VM compares function pointers against
     these to run attr calls without a full method-call frame */
@@ -146,7 +154,7 @@ index d61f580..2004303 100644
  mrb_value mrb_attr_reader(mrb_state *mrb, mrb_value obj);
  mrb_value mrb_attr_writer(mrb_state *mrb, mrb_value obj);
  
-@@ -679,7 +695,7 @@ void mrb_free_shape(mrb_state*);
+@@ -679,7 +696,7 @@ void mrb_free_shape(mrb_state*);
   * set of IVs (assigned in the same order) share the same shape,
   * eliminating per-object key storage.
   *
@@ -155,7 +163,7 @@ index d61f580..2004303 100644
   * RHash, etc. keep a traditional iv_tbl. Defined here (not variable.c) so
   * the VM can inline the shaped fast path of OP_GETIV/OP_SETIV.
   */
-@@ -694,55 +710,54 @@ typedef struct mrb_iv_shape {
+@@ -694,55 +711,54 @@ typedef struct mrb_iv_shape {
    struct mrb_iv_shape *sibling;   /* next child of same parent */
    mrb_sym edge;                   /* IV sym added from parent */
    uint16_t count;                 /* number of IV slots */
@@ -1845,10 +1853,80 @@ index d0cf271..9b9fbd1 100644
              /* Apply width formatting with padding */
              if ((flags&FWIDTH) && (width > slen)) {
 diff --git a/src/array.c b/src/array.c
-index cd5f9c3..52ae58f 100644
+index cd5f9c3..1df4e7f 100644
 --- a/src/array.c
 +++ b/src/array.c
-@@ -2596,7 +2596,7 @@ static const mrb_mt_entry array_rom_entries[] = {
+@@ -1952,6 +1952,32 @@ ary_eq(mrb_state *mrb, mrb_value ary1, mrb_value ary2)
+   return -1;
+ }
+ 
++/* VxAce3DS: arrays of small values, such as the keys of RPG Maker's self switches, are compared without
++   calling a method for every element. These kinds are equal under `==` exactly when they are under `eql?`,
++   and contain nothing, so there's no recursion to look out for. FALSE if the arrays hold anything else. */
++static mrb_bool
++ary_compare_plain(mrb_state *mrb, mrb_value ary1, mrb_value ary2, mrb_bool *eql)
++{
++  mrb_int len = RARRAY_LEN(ary1);
++  const mrb_value *p1 = RARRAY_PTR(ary1), *p2 = RARRAY_PTR(ary2);
++
++  *eql = FALSE;
++  for (mrb_int i=0; i<len; i++) {
++    mrb_value a = p1[i], b = p2[i];
++    enum mrb_vtype ta = mrb_type(a), tb = mrb_type(b);
++    if (ta != MRB_TT_INTEGER && ta != MRB_TT_SYMBOL && ta != MRB_TT_STRING && ta != MRB_TT_TRUE && ta != MRB_TT_FALSE) return FALSE;
++    if (tb != MRB_TT_INTEGER && tb != MRB_TT_SYMBOL && tb != MRB_TT_STRING && tb != MRB_TT_TRUE && tb != MRB_TT_FALSE) return FALSE;
++    if (mrb_obj_eq(mrb, a, b)) continue;
++    if (ta != tb) return TRUE;
++    if (ta == MRB_TT_INTEGER) {
++      if (mrb_integer(a) != mrb_integer(b)) return TRUE;
++    }
++    else if (ta != MRB_TT_STRING || !mrb_str_equal(mrb, a, b)) return TRUE;
++  }
++  *eql = TRUE;
++  return TRUE;
++}
++
+ /*
+  * call-seq:
+  *   array == other   -> true or false
+@@ -1970,6 +1996,9 @@ mrb_ary_eq(mrb_state *mrb, mrb_value ary1)
+   if (n == 1) return mrb_true_value();
+   if (n == 0) return mrb_false_value();
+ 
++  mrb_bool plain;
++  if (ary_compare_plain(mrb, ary1, ary2, &plain)) return mrb_bool_value(plain);
++
+   /* A pair already being compared is taken as equal, as in CRuby's
+      recursive_equal(), and the other elements decide the outcome. */
+   if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_OPSYM(eq), ary1, ary2)) {
+@@ -2011,6 +2040,9 @@ mrb_ary_eql(mrb_state *mrb, mrb_value ary1)
+   if (n == 1) return mrb_true_value();
+   if (n == 0) return mrb_false_value();
+ 
++  mrb_bool plain;
++  if (ary_compare_plain(mrb, ary1, ary2, &plain)) return mrb_bool_value(plain);
++
+   /* A pair already being compared is taken as equal, as in CRuby's
+      recursive_equal(), and the other elements decide the outcome. */
+   if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_SYM_Q(eql), ary1, ary2)) {
+@@ -2026,6 +2058,16 @@ mrb_ary_eql(mrb_state *mrb, mrb_value ary1)
+   return mrb_true_value();
+ }
+ 
++/* VxAce3DS: for a Hash's array keys: `eql?` without a call, if that's still Array's own and the elements allow it. */
++mrb_bool
++mrb_ary_eql_plain(mrb_state *mrb, mrb_value ary1, mrb_value ary2, mrb_bool *eql)
++{
++  if (!mrb_func_basic_p(mrb, ary1, MRB_SYM_Q(eql), mrb_ary_eql)) return FALSE;
++  *eql = FALSE;
++  if (!mrb_array_p(ary2) || RARRAY_LEN(ary1) != RARRAY_LEN(ary2)) return TRUE;
++  return ary_compare_plain(mrb, ary1, ary2, eql);
++}
++
+ /*
+  * call-seq:
+  *   array <=> other_array -> -1, 0, or 1
+@@ -2596,7 +2638,7 @@ static const mrb_mt_entry array_rom_entries[] = {
    MRB_MT_ENTRY(mrb_ary_concat_m,     MRB_SYM(concat),          MRB_ARGS_REQ(1)),                   /* 15.2.12.5.8  */
    MRB_MT_ENTRY(mrb_ary_delete,       MRB_SYM(delete),          MRB_ARGS_REQ(1)),
    MRB_MT_ENTRY(mrb_ary_delete_at,    MRB_SYM(delete_at),       MRB_ARGS_REQ(1)),                   /* 15.2.12.5.9  */
@@ -1857,7 +1935,7 @@ index cd5f9c3..52ae58f 100644
    MRB_MT_ENTRY(mrb_ary_eq,           MRB_OPSYM(eq),            MRB_ARGS_REQ(1)),
    MRB_MT_ENTRY(mrb_ary_eql,          MRB_SYM_Q(eql),           MRB_ARGS_REQ(1)),
    MRB_MT_ENTRY(mrb_ary_first,        MRB_SYM(first),           MRB_ARGS_OPT(1)),                   /* 15.2.12.5.13 */
-@@ -2605,7 +2605,7 @@ static const mrb_mt_entry array_rom_entries[] = {
+@@ -2605,7 +2647,7 @@ static const mrb_mt_entry array_rom_entries[] = {
    MRB_MT_ENTRY(mrb_ary_replace_m,    MRB_SYM(initialize_copy), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.12.5.16 */
    MRB_MT_ENTRY(mrb_ary_join_m,       MRB_SYM(join),            MRB_ARGS_OPT(1)),                   /* 15.2.12.5.17 */
    MRB_MT_ENTRY(mrb_ary_last,         MRB_SYM(last),            MRB_ARGS_OPT(1)),                   /* 15.2.12.5.18 */
@@ -1866,7 +1944,7 @@ index cd5f9c3..52ae58f 100644
    MRB_MT_ENTRY(mrb_ary_pop,          MRB_SYM(pop),             MRB_ARGS_NONE()),                   /* 15.2.12.5.21 */
    MRB_MT_ENTRY(mrb_ary_push_m,       MRB_SYM(push),            MRB_ARGS_ANY()),                    /* 15.2.12.5.22 */
    MRB_MT_ENTRY(mrb_ary_replace_m,    MRB_SYM(replace),         MRB_ARGS_REQ(1)),                   /* 15.2.12.5.23 */
-@@ -2613,7 +2613,7 @@ static const mrb_mt_entry array_rom_entries[] = {
+@@ -2613,7 +2655,7 @@ static const mrb_mt_entry array_rom_entries[] = {
    MRB_MT_ENTRY(mrb_ary_reverse_bang, MRB_SYM_B(reverse),       MRB_ARGS_NONE()),                   /* 15.2.12.5.25 */
    MRB_MT_ENTRY(mrb_ary_rindex_m,     MRB_SYM(rindex),          MRB_ARGS_OPT(1)),                   /* 15.2.12.5.26 */
    MRB_MT_ENTRY(mrb_ary_shift_m,      MRB_SYM(shift),           MRB_ARGS_OPT(1)),                   /* 15.2.12.5.27 */
@@ -2653,10 +2731,28 @@ index de21a57..9bc36d0 100644
        }
      }
 diff --git a/src/object.c b/src/object.c
-index ec90d9a..26d67d4 100644
+index ec90d9a..71a9fc8 100644
 --- a/src/object.c
 +++ b/src/object.c
-@@ -348,7 +348,7 @@ static const mrb_mt_entry nil_rom_entries[] = {
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include <mruby.h>
++#include <mruby/array.h>
+ #include <mruby/class.h>
+ #include <mruby/numeric.h>
+ #include <mruby/string.h>
+@@ -85,6 +86,9 @@ MRB_API mrb_bool
+ mrb_equal(mrb_state *mrb, mrb_value obj1, mrb_value obj2)
+ {
+   if (mrb_obj_eq(mrb, obj1, obj2)) return TRUE;
++  /* VxAce3DS: no call to find that two numbers or names differ; OP_EQ doesn't make one either */
++  if (mrb_integer_p(obj1) && mrb_integer_p(obj2)) return mrb_integer(obj1) == mrb_integer(obj2);
++  if (mrb_symbol_p(obj1) && mrb_symbol_p(obj2)) return FALSE;
+ #ifndef MRB_NO_FLOAT
+   /* value mixing with integer and float */
+   else if (mrb_integer_p(obj1) && mrb_float_p(obj2)) {
+@@ -348,7 +352,7 @@ static const mrb_mt_entry nil_rom_entries[] = {
    MRB_MT_ENTRY(false_and,   MRB_OPSYM(and), MRB_ARGS_REQ(1)),  /* 15.2.4.3.1  */
    MRB_MT_ENTRY(false_or,    MRB_OPSYM(or), MRB_ARGS_REQ(1)),  /* 15.2.4.3.2  */
    MRB_MT_ENTRY(false_xor,   MRB_OPSYM(xor), MRB_ARGS_REQ(1)),  /* 15.2.4.3.3  */
@@ -2665,6 +2761,18 @@ index ec90d9a..26d67d4 100644
    MRB_MT_ENTRY(nil_to_s,    MRB_SYM(to_s),  MRB_ARGS_NONE()),  /* 15.2.4.3.5  */
    MRB_MT_ENTRY(nil_inspect, MRB_SYM(inspect), MRB_ARGS_NONE()),
    MRB_MT_ENTRY(nil_match,   MRB_OPSYM(match), MRB_ARGS_REQ(1)),
+@@ -907,6 +911,11 @@ mrb_eql(mrb_state *mrb, mrb_value obj1, mrb_value obj2)
+   case MRB_TT_STRING:
+     if (!mrb_string_p(obj2)) return FALSE;
+     return mrb_str_equal(mrb, obj1, obj2);
++  case MRB_TT_ARRAY: {   /* VxAce3DS */
++    mrb_bool eql;
++    if (mrb_ary_eql_plain(mrb, obj1, obj2, &eql)) return eql;
++    break;
++  }
+   default:
+     break;
+   }
 diff --git a/src/state.c b/src/state.c
 index ca3e683..92f7e36 100644
 --- a/src/state.c

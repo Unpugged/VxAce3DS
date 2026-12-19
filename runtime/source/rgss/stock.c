@@ -18,6 +18,7 @@
 #include <mruby/string.h>
 #include <mruby/variable.h>
 
+#include "host.h"
 #include "log.h"
 #include "rgss/binding.h"
 
@@ -157,12 +158,24 @@ static bool data_is_stock(mrb_state* mrb)
 	       is_c(mrb, mrb_class_get(mrb, "Table"), mrb_intern_lit(mrb, "[]"), NULL);
 }
 
+/* A test hook for emulator runs: test.rb in HOST_DIR runs once, when the game's scripts are loaded. It can measure
+ * things or change methods while the game plays. Without the file nothing happens. */
+static void run_test_script(mrb_state* mrb, mrb_value self)
+{
+	mrb_value code = rgss_read_file(mrb, HOST_DIR "/test.rb");
+	if (!mrb_string_p(code)) return;
+	log_printf("Test script: " HOST_DIR "/test.rb\n");
+	mrb_value top = mrb_const_get(mrb, mrb_obj_value(mrb->object_class), mrb_intern_lit(mrb, "TOPLEVEL_BINDING"));
+	mrb_funcall(mrb, self, "eval", 3, code, top, mrb_str_new_lit(mrb, "test.rb"));
+}
+
 /* __vxace_stock: called when the game's main loop starts, with every script loaded. */
 static mrb_value stock_install(mrb_state* mrb, mrb_value self)
 {
 	static bool done;
 	if (done || !mrb_class_defined(mrb, "Game_Map")) return mrb_nil_value();
 	done = true;
+	run_test_script(mrb, self);
 	if (!data_is_stock(mrb)) return mrb_nil_value();
 	/* Through eval, like the game's scripts, so that equal source means equal bytecode. */
 	mrb_value top = mrb_const_get(mrb, mrb_obj_value(mrb->object_class), mrb_intern_lit(mrb, "TOPLEVEL_BINDING"));

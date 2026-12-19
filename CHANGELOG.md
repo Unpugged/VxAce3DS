@@ -5,6 +5,14 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Scripts run faster: a frame of Princess & Conquest's tavern takes 64 ms instead of 81 in Azahar (scripts 57-65 ms
+  instead of 75). Not tested on hardware. 92 small cases give the same results interpreted, compiled and in desktop Ruby.
+  - In compiled code (`jit.c`, `jit_stubs.s`): array elements, `yield`, variables of the method around a block, optional
+    arguments, `super` without a list, and `case` with numbers, names and strings no longer go through the interpreter's C.
+    Methods of up to 30000 bytes of bytecode are compiled, instead of 6000.
+  - Hashes with arrays as keys, like RPG Maker's self switches, compare them without a method call per element (mruby).
+  - `Array#include?` is in C, and `Array#each` is written so that it compiles better.
+- For tests: `test.rb` next to `log.txt` runs once when the game's main loop starts; `run_cia.ps1 -Until` takes a pattern.
 - Map zoom: a slider in the Screen panel makes the map bigger around the player, up to one game pixel per screen pixel,
   while windows, pictures and counters stay whole. Off by default, kept per game (`rgss/zoom.c`). It also draws less:
   2-4 ms instead of 7 for Princess & Conquest's tavern. A game doesn't say which sprites belong to the map, so that is

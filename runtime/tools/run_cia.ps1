@@ -121,7 +121,7 @@ try {
         Start-Sleep -Milliseconds 500
         if ($shots.Count -gt 0) { continue }
         if (-not $log) { $log = Find-RunLog $start }
-        if ($Until -and $log -and (Select-String -Path $log -Pattern $Until -SimpleMatch -Quiet)) { break }
+        if ($Until -and $log -and (Select-String -Path $log -Pattern $Until -Quiet)) { break }
     }
     if ($proc.HasExited) { "Azahar exited by itself (code $($proc.ExitCode)) - possibly closed by another script." }
     "Ran for $([int]((Get-Date) - $start).TotalSeconds) s."
