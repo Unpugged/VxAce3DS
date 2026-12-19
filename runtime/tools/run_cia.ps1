@@ -1,11 +1,12 @@
 # Runs a VxAce3DS CIA in Azahar with its window hidden, then prints the runtime log.
 #   run_cia.ps1 -Cia <file.cia> -Title <title id low, e.g. 0eb31200> [-Seconds 300] [-Until "Script error"] [-Tail 80]
 #               [-ShotAt 70,100 [-ShotName shot]]   screenshots of the Azahar window alone, next to this script
+# -Gdb <port> starts Azahar's GDB stub there (RpgMV3DS/runtime/tools/pc_sample.py samples where the CPU is).
 # Without -Cia it boots the title that is already installed. To press buttons, write
 # %APPDATA%\Azahar\sdmc\rpgcia\vxace3ds\autoinput.txt (see controls.c): Azahar ignores keys sent to a hidden window.
 # Shares the machine with other agents' Azahar runs: it only stops the Azahar processes it started
 # (by process id) and doesn't touch Azahar's settings file, so sound stays at the user's setting.
-param([string]$Cia = "", [Parameter(Mandatory)][string]$Title, [int]$Seconds = 300, [string]$Until = "Script error", [int]$Tail = 80, [int[]]$ShotAt = @(), [string]$ShotName = "shot")
+param([string]$Cia = "", [Parameter(Mandatory)][string]$Title, [int]$Seconds = 300, [string]$Until = "Script error", [int]$Tail = 80, [int[]]$ShotAt = @(), [string]$ShotName = "shot", [int]$Gdb = 0)
 
 $azahar = "C:\Modding\3ds\Azahar\azahar.exe"
 $logs = "$env:APPDATA\Azahar\sdmc\rpgcia\logs"
@@ -105,7 +106,7 @@ try {
     $app = Get-ChildItem $appGlob -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $app) { "Title $Title isn't installed in Azahar."; exit 1 }
     $start = Get-Date
-    $proc = Start-Process $azahar -ArgumentList "`"$($app.FullName)`"" -WindowStyle Hidden -PassThru
+    $proc = Start-Process $azahar -ArgumentList "$(if ($Gdb) { "-g $Gdb " })`"$($app.FullName)`"" -WindowStyle Hidden -PassThru
     $mine += $proc
     $shots = [System.Collections.ArrayList]@($ShotAt)
     while (((Get-Date) - $start).TotalSeconds -lt $Seconds -and -not $proc.HasExited) {

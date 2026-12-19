@@ -5,6 +5,12 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Map zoom: a slider in the Screen panel makes the map bigger around the player, up to one game pixel per screen pixel,
+  while windows, pictures and counters stay whole. Off by default, kept per game (`rgss/zoom.c`). It also draws less:
+  2-4 ms instead of 7 for Princess & Conquest's tavern. A game doesn't say which sprites belong to the map, so that is
+  worked out: everything in the tilemap's viewport, sprites that keep a map character, sprites that first show up on one
+  (damage numbers), and blended sprites over the whole screen (lights). Not tested on hardware.
+- `run_cia.ps1 -Gdb <port>`, and the log says "Test input: done" ten seconds after the last scripted press.
 - Princess & Conquest's world map has its ground (hardware: black). It is one 2880x3072 picture, with an overlay of the
   same size on top: 34 MB each, unpacked. PNGs of 6 MB and more are now kept as compressed squares of 128x128, and only
   those on screen are unpacked (`bigpic.c`): the two take 2.3 MB. All 302 such pictures of the game were checked on a

@@ -276,6 +276,7 @@ static void define_bindings(mrb_state* mrb)
 	rgss_init_text(mrb);
 	rgss_init_table(mrb);
 	rgss_init_tilemap(mrb);
+	rgss_init_zoom(mrb);
 	rgss_init_io(mrb);
 	rgss_init_marshal(mrb);
 	rgss_init_crypt(mrb);

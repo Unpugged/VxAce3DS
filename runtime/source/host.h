@@ -13,6 +13,8 @@
 #include "worker.h"
 
 #define HOST_DIR "sdmc:/rpgcia/vxace3ds"   /* loading times, autoinput.txt */
+#define HOST_ZOOM 1                        /* the map can be zoomed (rgss/zoom.c) */
+float host_zoom_factor(int zoom);          /* how many times bigger a zoom setting (controls.h) makes it */
 #define HOST_RGSS 1                        /* controls.c also works out RGSS3's own keys */
 #define host_font vlgothic_bin             /* for the panels' text */
 

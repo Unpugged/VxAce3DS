@@ -59,6 +59,17 @@ struct Drawable
 	void (*viewport_effects)(Drawable* self, const Clip* area);
 	/* How grey the viewport's tone makes everything drawn so far, 0..1. */
 	float (*viewport_gray)(Drawable* self);
+
+	/* For map zoom (zoom.c) */
+	struct RObject* obj;         /* the Ruby object, or NULL */
+	bool is_tilemap;
+	bool fixed;                  /* part of a Window: never on the map */
+	bool on_map;                 /* drawn zoomed, set every frame */
+	bool follows_map;
+	u8 looks;                    /* times zoom.c has asked Ruby about it */
+	unsigned seen;
+	bool (*covers_screen)(Drawable* self);   /* a blended picture over the whole screen */
+	void (*describe)(Drawable* self, char* out, size_t size);
 };
 
 void graphics_add(Drawable* d);

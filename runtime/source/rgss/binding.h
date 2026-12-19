@@ -51,6 +51,7 @@ void rgss_set_save_dir(const char* dir);
 void rgss_init_types(mrb_state* mrb);
 void rgss_init_table(mrb_state* mrb);
 void rgss_init_tilemap(mrb_state* mrb);
+void rgss_init_zoom(mrb_state* mrb);
 
 /* Table's storage: element (x, y, z) is data[x + xsize * (y + ysize * z)]. */
 typedef struct { int dim, xsize, ysize, zsize; int16_t* data; } RgssTable;
