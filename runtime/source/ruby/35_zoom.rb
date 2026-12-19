@@ -17,7 +17,7 @@ module VxZoom
     end
 
     def near?(at, want, last, loops)
-      return true if loops
+      return true if loops || last <= 0   # a map that fits on the screen has no camera to move; games place it as they like
       want = last if want > last
       want = 0 if want < 0
       (at - want).abs < 1.5
