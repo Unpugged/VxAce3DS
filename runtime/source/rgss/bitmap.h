@@ -47,6 +47,7 @@ typedef struct Bitmap
 	char* src;           /* file the pixels came from, while they are unmodified (they can be reloaded) */
 	uint32_t* packed;    /* run-length-encoded copy of the pixels: of an evicted bitmap, or of one from a file */
 	size_t packed_size;  /* bytes */
+	struct BigPic* big;  /* a big picture from a file: compressed squares, one for each tile (bigpic.h), until it is changed */
 	struct Bitmap *prev, *next;   /* all bitmaps holding resources */
 	unsigned last_use;   /* when the CPU pixels were last needed (eviction drops the oldest first) */
 	unsigned last_draw;  /* draw frame it was last drawn in (on-screen bitmaps keep their textures) */

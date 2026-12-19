@@ -713,7 +713,7 @@ static void game_rect(C2D_DrawParams* p)
  * on top at overlay_alpha (0..1), in the order map_tex gives if `map`, then apply brightness. */
 static struct
 {
-	bool scene, map;
+	bool scene, map, hold;
 	C3D_Tex *base, *overlay;
 	float overlay_alpha;
 	int brightness;
@@ -791,8 +791,8 @@ static void draw_frame(void* arg)
 	u64 t = svcGetSystemTick();
 	current_blend = -1;
 	if (job.scene) gpu_list();
-	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
-	C3D_FrameEnd(0);
+	if (!job.hold) present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
+	C3D_FrameEnd(0);   /* shows nothing new if the top screen wasn't drawn to */
 	job.ticks = svcGetSystemTick() - t;
 }
 
@@ -800,7 +800,7 @@ static void draw_frame(void* arg)
 void graphics_reshow(void)
 {
 	worker_wait();
-	if (!job.base) return;
+	if (!job.base || job.hold) return;
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	current_blend = -1;
 	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
@@ -810,6 +810,10 @@ void graphics_reshow(void)
 /* Sends off the frame begin_frame started. */
 static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, bool map)
 {
+	/* Until the game has something to draw, the pug stays (bootpug.h). */
+	static bool shown;
+	job.hold = !shown && (!scene || cmd_count == 0);
+	shown = !job.hold;
 	job.map = map;
 	job.scene = scene;
 	job.base = base;

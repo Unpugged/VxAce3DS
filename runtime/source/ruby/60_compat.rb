@@ -2,6 +2,7 @@
 module Kernel
   def rgss_main
     VxProf.install if VxProf::ON
+    __vxace_stock
     begin
       yield
     rescue RGSSReset

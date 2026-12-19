@@ -5,6 +5,16 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased (on master)
 
+- Princess & Conquest's world map has its ground (hardware: black). It is one 2880x3072 picture, with an overlay of the
+  same size on top: 34 MB each, unpacked. PNGs of 6 MB and more are now kept as compressed squares of 128x128, and only
+  those on screen are unpacked (`bigpic.c`): the two take 2.3 MB. All 302 such pictures of the game were checked on a
+  PC: squares of up to 256 colours come back exactly, others with the colours of a 16-bit texture; the biggest needs
+  7 MB.
+- `Game_Map#tile_id`, `layered_tiles` and `layered_tiles_flag?` run in C if the game has them exactly as RPG Maker wrote
+  them, which is checked on the bytecode (`stock.c`). Opening Princess & Conquest's world map takes 51 s in Azahar
+  instead of 124, most of it still its action system's scan of every cell. No change in frame rate in the tavern.
+- An ASCII pug on the top screen while a game loads, instead of a plain colour (`bootpug.c`, the same file in both
+  runtimes). It stays until the game draws its first picture.
 - Branch counts (`runtime/pgo`) recorded again, in LonaRPG: since the 24-bit jumps for Princess & Conquest the interpreter's
   main loop no longer matched the old ones and was compiled without them. Same speed in Azahar, which doesn't count cache
   misses; not measured on hardware.

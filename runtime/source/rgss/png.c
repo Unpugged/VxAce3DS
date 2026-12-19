@@ -38,7 +38,11 @@ typedef struct
 	int w, h, y, type, bpp;
 	uint32_t row_bytes, have;   /* bytes of the current row so far, counting the filter byte */
 	uint8_t *row, *prev;        /* 8 bytes of zeros, the row; row[7] holds the filter type while reading */
-	uint8_t* out;
+	uint8_t* out;               /* the picture, or band_h rows of it if fn is set */
+	int band_h;
+	png_band_fn fn;
+	void* ctx;
+	bool stopped;               /* fn returned false */
 	uint8_t palette[256][4];
 	int key[3];                 /* the transparent colour of a picture without alpha, or -1 */
 } Png;
@@ -125,7 +129,7 @@ static void finish_row(Png* p)
 	default: p->bad = true; return;
 	}
 
-	uint8_t* o = p->out + (size_t)p->y * p->w * 4;
+	uint8_t* o = p->out + (size_t)(p->y % p->band_h) * p->w * 4;
 	const int w = p->w;
 	switch (p->type)
 	{
@@ -155,6 +159,11 @@ static void finish_row(Png* p)
 	p->row = t;
 	p->y++;
 	p->have = 0;
+	if (p->fn && (p->y % p->band_h == 0 || p->y == p->h))
+	{
+		int rows = (p->y - 1) % p->band_h + 1;
+		if (!p->fn(p->ctx, p->w, p->h, p->y - rows, rows, p->out)) p->bad = p->stopped = true;
+	}
 }
 
 /* Hands the window's new bytes to the rows. */
@@ -346,12 +355,13 @@ bool png_size(const char* path, int* w, int* h)
 	return true;
 }
 
-uint8_t* png_load(const char* path, int* w, int* h, int* oom)
+/* Returns the picture or, if fn is set, only whether it worked. */
+static bool read_png(const char* path, int band_h, png_band_fn fn, void* ctx, uint8_t** picture, int* w, int* h, int* oom, void* (*get)(size_t))
 {
 	*oom = 0;
 	FILE* f = fopen(path, "rb");
-	if (!f) return NULL;
-	uint8_t* result = NULL;
+	if (!f) return false;
+	bool ok = false;
 	Png* p = NULL;
 	uint8_t b[33];
 	if (fread(b, 1, 33, f) != 33 || memcmp(b, "\x89PNG\r\n\x1a\n", 8) || memcmp(b + 12, "IHDR", 4)) goto done;
@@ -363,7 +373,7 @@ uint8_t* png_load(const char* path, int* w, int* h, int* oom)
 	if (!width || !height || width > 16384 || height > 16384) goto done;
 
 	*oom = 1;
-	p = malloc(sizeof(Png));
+	p = get(sizeof(Png));
 	if (!p) goto done;
 	memset(p, 0, offsetof(Png, window));
 	p->written = p->flushed = 0;
@@ -379,8 +389,11 @@ uint8_t* png_load(const char* path, int* w, int* h, int* oom)
 	p->key[1] = p->key[2] = -1;
 	p->row = calloc(1, p->row_bytes + 8);
 	p->prev = calloc(1, p->row_bytes + 8);
+	p->band_h = fn && (uint32_t)band_h < height ? band_h : (int)height;
+	p->fn = fn;
+	p->ctx = ctx;
 	p->out = NULL;
-	if (p->row && p->prev) p->out = malloc((size_t)width * height * 4);
+	if (p->row && p->prev) p->out = get((size_t)width * p->band_h * 4);
 	if (!p->out) goto done;
 	*oom = 0;
 	for (int i = 0; i < 256; i++) { p->palette[i][0] = p->palette[i][1] = p->palette[i][2] = 0; p->palette[i][3] = 255; }
@@ -404,13 +417,25 @@ uint8_t* png_load(const char* path, int* w, int* h, int* oom)
 	inflate_rows(p);
 	if (!p->bad && p->y == p->h)
 	{
-		result = p->out;
-		p->out = NULL;
+		ok = true;
+		if (picture) { *picture = p->out; p->out = NULL; }
 		*w = p->w;
 		*h = p->h;
 	}
+	if (p->stopped) *oom = 1;
 done:
 	if (p) { free(p->row); free(p->prev); free(p->out); free(p); }
 	fclose(f);
-	return result;
+	return ok;
+}
+
+uint8_t* png_load(const char* path, int* w, int* h, int* oom)
+{
+	uint8_t* px = NULL;
+	return read_png(path, 0, NULL, NULL, &px, w, h, oom, malloc) ? px : NULL;
+}
+
+bool png_bands(const char* path, int rows, png_band_fn fn, void* ctx, int* w, int* h, int* oom, void* (*get)(size_t))
+{
+	return read_png(path, rows, fn, ctx, NULL, w, h, oom, get);
 }
