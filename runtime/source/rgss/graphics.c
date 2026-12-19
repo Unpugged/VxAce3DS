@@ -17,6 +17,7 @@
 
 #include "controls.h"
 #include "ctlpanel.h"
+#include "heapcheck.h"
 #include "loadscreen.h"
 #include "jit.h"
 #include "log.h"
@@ -952,6 +953,7 @@ bool graphics_update(void)
 {
 	u64 t0 = svcGetSystemTick();
 	worker_wait();   /* aptMainLoop may hand the GPU to the HOME Menu */
+	heapcheck("after the scripts, before the HOME Menu");
 	t_helper += job.ticks;
 	job.ticks = 0;
 	if (!aptMainLoop()) return false;
@@ -969,6 +971,7 @@ bool graphics_update(void)
 	frame_count++;
 	log_screen_update();
 	input_poll();
+	heapcheck("at the end of a frame");
 	pgo_update();
 	if (ctlpanel_update())   /* the game was paused: don't count that as a slow frame */
 	{

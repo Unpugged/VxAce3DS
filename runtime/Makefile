@@ -71,8 +71,14 @@ endif
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
+# HEAPCHECK=1: a test build that watches the system's list of free memory (source/heapcheck.h). Delete build/ after changing it.
+ifneq ($(HEAPCHECK),)
+CFLAGS	+=	-DHEAPCHECK=$(HEAPCHECK)
+HEAPCHECK_WRAP	:=	-Wl,--wrap=svcControlMemory
+endif
+
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc
+LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc$(HEAPCHECK_WRAP)
 
 LIBS	:= -lcitro2d -lcitro3d -lctru -lm $(if $(filter gen,$(PGO)),-lgcov)
 ifneq ($(HAVE_MRUBY),)

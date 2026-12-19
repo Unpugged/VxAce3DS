@@ -4,6 +4,7 @@
 #include "bootpug.h"
 #include "controls.h"
 #include "heap.h"
+#include "heapcheck.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "prof.h"
@@ -121,6 +122,8 @@ int main(int argc, char** argv)
 	if (is_new && osGetMemRegionSize(MEMREGION_APPLICATION) < 100u * 1024 * 1024)
 		log_printf("Warning: New 3DS but only the original 64 MB memory mode; big games may run out\n");
 
+	heapcheck_init();
+
 	boot_step("Opening game data...");
 	if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
 
@@ -163,7 +166,7 @@ int main(int argc, char** argv)
 		worker_exit();
 		log_closing("sound");
 		audio_shutdown();
-		if (aptMainLoop()) wait_for_button();
+		if (aptMainLoop() && !HEAPCHECK_PRACTICE) wait_for_button();
 #else
 		test_shell();
 #endif

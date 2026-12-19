@@ -1,3 +1,4 @@
+#include "heapcheck.h"
 #include "log.h"
 
 #include <3ds.h>
@@ -130,6 +131,7 @@ bool log_init(const char* label)
 void log_closing(const char* step)
 {
 	log_printf("Closing: %s\n", step);
+	heapcheck_closing(step);
 	if (log_file) fflush(log_file);
 }
 
