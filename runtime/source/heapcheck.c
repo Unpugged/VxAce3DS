@@ -197,8 +197,22 @@ void heapcheck_closing(const char* step)
 	if (on) log_printf("HEAPCHECK: fine, %lu free blocks, %lu KB; %lu checks, %lu searches\n", walk.count, walk.pages * 4, checks, scans);
 }
 
+static void on_apt(APT_HookType hook, void* param)
+{
+	static const char* const names[APTHOOK_COUNT] = { [APTHOOK_ONSUSPEND] = "HOME Menu opened", [APTHOOK_ONRESTORE] = "back from the HOME Menu",
+		[APTHOOK_ONSLEEP] = "going to sleep", [APTHOOK_ONWAKEUP] = "woke up", [APTHOOK_ONEXIT] = "asked to close" };
+	(void)param;
+	if (hook >= APTHOOK_COUNT || !names[hook]) return;
+	t_last = on ? 0 : t_last;   /* check now, however recent the last one */
+	heapcheck(names[hook]);
+	log_printf("HEAPCHECK: %s\n", names[hook]);
+	log_flush();
+}
+
 void heapcheck_init(void)
 {
+	static aptHookCookie cookie;
+	aptHook(&cookie, on_apt, NULL);
 	s64 v = 0;
 	t_start = svcGetSystemTick();
 	log_path(closing_path, sizeof(closing_path), "closing.txt");

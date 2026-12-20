@@ -1376,7 +1376,10 @@ static mrb_value m_dump(mrb_state* mrb, mrb_value self)
 	mrb_int argc = mrb_get_args(mrb, "o|oo", &obj, &a1, &a2);
 	mrb_value io = mrb_nil_value();
 	if (argc >= 2 && !mrb_integer_p(a1)) io = a1;
+	uint64_t t0 = svcGetSystemTick();
 	mrb_value str = rgss_marshal_dump(mrb, obj);
+	unsigned ms = (unsigned)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000));
+	if (ms >= 1000) log_printf("Marshal.dump: %u KB took %u ms\n", (unsigned)(RSTRING_LEN(str) / 1024), ms);
 	if (mrb_nil_p(io)) return str;
 	mrb_funcall(mrb, io, "write", 1, str);
 	return io;

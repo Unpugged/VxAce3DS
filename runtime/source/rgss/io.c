@@ -446,6 +446,7 @@ static mrb_value file_write(mrb_state* mrb, mrb_value self)
 	RFile* f = file_get(mrb, self);
 	if (!f->writable) mrb_raise(mrb, io_error, "not opened for writing");
 	mrb_int total = 0;
+	uint64_t t0 = svcGetSystemTick();
 	for (mrb_int i = 0; i < argc; i++)
 	{
 		mrb_value s = mrb_obj_as_string(mrb, argv[i]);
@@ -453,6 +454,8 @@ static mrb_value file_write(mrb_state* mrb, mrb_value self)
 			mrb_raise(mrb, io_error, "write failed (SD card full?)");
 		total += RSTRING_LEN(s);
 	}
+	unsigned ms = (unsigned)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000));
+	if (ms >= 500) log_printf("File#write: %u KB took %u ms\n", (unsigned)(total / 1024), ms);
 	return mrb_int_value(mrb, total);
 }
 
