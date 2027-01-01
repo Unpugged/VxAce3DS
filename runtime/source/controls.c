@@ -6,8 +6,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include "host.h"
 #include "log.h"
-#include "rgss/input.h"
 #include "savepath.h"
 
 #define CONTROLS_DIR "sdmc:/rpgcia/controls"
@@ -112,6 +112,7 @@ const KeyDef control_keys[] =
 #define KEY_COUNT ((int)(sizeof(control_keys) / sizeof(control_keys[0])))
 const int control_key_count = KEY_COUNT;
 
+#ifdef HOST_RGSS
 /* What RGSS3's own Input module reads from the keyboard (RPG Maker's default keys). */
 static const struct { u8 vk, key; } rgss_keyboard[] =
 {
@@ -132,6 +133,7 @@ static const struct { u8 input, key; } rgss_gamepad[] =
 	{ XB_A, RGSS_C }, { XB_B, RGSS_B }, { XB_X, RGSS_A }, { XB_Y, RGSS_X },
 	{ XB_LB, RGSS_L }, { XB_RB, RGSS_R }, { XB_BACK, RGSS_Y }, { XB_START, RGSS_Z },
 };
+#endif
 
 /* ---------------------------------------------------------------- defaults */
 
@@ -200,6 +202,7 @@ const char* button_short_name(int b) { return buttons[b].brief; }
  *
  *   mode=keyboard
  *   screen=fit
+ *   zoom=0
  *   [keyboard]
  *   Z=A
  *   UP=DUP+CIRCLEUP
@@ -211,6 +214,11 @@ const char* button_short_name(int b) { return buttons[b].brief; }
 static const char* const mode_ids[CTL_MODE_COUNT] = { "keyboard", "xbox" };
 static const char* const screen_ids[SCREEN_SIZE_COUNT] = { "fit", "wider", "stretch" };
 static ScreenSize screen_size = SCREEN_FIT;
+
+static int map_zoom;
+
+int controls_map_zoom(void) { return map_zoom; }
+void controls_set_map_zoom(int zoom) { map_zoom = zoom < 0 ? 0 : zoom > ZOOM_MAX ? ZOOM_MAX : zoom; }
 
 ScreenSize controls_screen_size(void) { return screen_size; }
 void controls_set_screen_size(ScreenSize size) { if (size < SCREEN_SIZE_COUNT) screen_size = size; }
@@ -254,6 +262,7 @@ static bool load(void)
 				if (strcasecmp(line, "mode") == 0 && strcasecmp(eq + 1, mode_ids[m]) == 0) mode = m;
 			for (int z = 0; z < SCREEN_SIZE_COUNT; z++)
 				if (strcasecmp(line, "screen") == 0 && strcasecmp(eq + 1, screen_ids[z]) == 0) screen_size = z;
+			if (strcasecmp(line, "zoom") == 0) controls_set_map_zoom(atoi(eq + 1));
 			continue;
 		}
 		for (int t = 0; t < controls_target_count(section); t++)
@@ -270,6 +279,7 @@ bool controls_save(void)
 	if (!f) { log_printf("Couldn't save the controls to %s\n", ini_path); return false; }
 	fprintf(f, "mode=%s\n", mode_ids[mode]);
 	fprintf(f, "screen=%s\n", screen_ids[screen_size]);
+	if (HOST_ZOOM) fprintf(f, "zoom=%d\n", map_zoom);
 	for (int m = 0; m < CTL_MODE_COUNT; m++)
 	{
 		fprintf(f, "\n[%s]\n", mode_ids[m]);
@@ -290,6 +300,8 @@ bool controls_save(void)
 	return ok;
 }
 
+static void autoinput_load(void);
+
 void controls_init(void)
 {
 	u64 tid = 0;
@@ -297,15 +309,92 @@ void controls_init(void)
 	snprintf(ini_path, sizeof(ini_path), CONTROLS_DIR "/%016llX.ini", tid);
 	for (int m = 0; m < CTL_MODE_COUNT; m++) controls_reset(m);
 	bool saved = load();
-	log_printf("Controls: %s, %s; screen: %s\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
-	           screen_ids[screen_size]);
+	autoinput_load();
+	log_printf("Controls: %s, %s; screen: %s, map zoom: %d%%\n", mode == CTL_XBOX ? "Xbox controller" : "keyboard", saved ? ini_path : "default buttons",
+	           screen_ids[screen_size], map_zoom);
+}
+
+/* ---------------------------------------------------------------- test input */
+
+/* A test hook for emulator runs, where a hidden window gets no keys: if autoinput.txt exists in HOST_DIR,
+ * each line "<seconds> <button> [<seconds held>]" holds that button (an id from the buttons table:
+ * A, START, DUP, ...) at that time since boot, for 0.2 s unless given, and "<seconds> TOUCH <x> <y>" taps the
+ * bottom screen there. Each counts for at least one frame, however slow. Ten seconds after the last one the log says
+ * "Test input: done", for scripts to stop at. Without the file nothing happens. */
+#define AUTOINPUT_PATH HOST_DIR "/autoinput.txt"
+#define AUTOINPUT_MAX 256
+static struct { u64 from, to; u32 key; s16 x, y; bool used; } autoinput[AUTOINPUT_MAX];
+static int autoinput_count;
+
+static void autoinput_load(void)
+{
+	FILE* f = fopen(AUTOINPUT_PATH, "r");
+	if (!f) return;
+	u64 now = osGetTime();
+	char line[128], id[32];
+	while (autoinput_count < AUTOINPUT_MAX && fgets(line, sizeof(line), f))
+	{
+		double at, hold = 0.2, y = 0;
+		int n = sscanf(line, "%lf %31s %lf %lf", &at, id, &hold, &y);
+		if (n < 2) continue;
+		if (n == 4 && strcasecmp(id, "TOUCH") == 0)
+		{
+			autoinput[autoinput_count].from = now + (u64)(at * 1000);
+			autoinput[autoinput_count].to = now + (u64)(at * 1000) + 200;
+			autoinput[autoinput_count].x = (s16)hold;
+			autoinput[autoinput_count].y = (s16)y;
+			autoinput[autoinput_count++].key = KEY_TOUCH;
+			continue;
+		}
+		for (int b = 0; b < BTN_COUNT; b++)
+			if (strcasecmp(id, buttons[b].id) == 0)
+			{
+				autoinput[autoinput_count].from = now + (u64)(at * 1000);
+				autoinput[autoinput_count].to = now + (u64)((at + hold) * 1000);
+				autoinput[autoinput_count++].key = buttons[b].key;
+				break;
+			}
+	}
+	fclose(f);
+	log_printf("Test input: %d presses from %s\n", autoinput_count, AUTOINPUT_PATH);
+}
+
+static bool autoinput_on(int i, u64 now)
+{
+	if (now < autoinput[i].from || (now >= autoinput[i].to && autoinput[i].used)) return false;
+	autoinput[i].used = true;
+	return true;
+}
+
+static u32 keys_held(void)
+{
+	u32 h = host_keys();
+	u64 now = autoinput_count ? osGetTime() : 0;
+	for (int i = 0; i < autoinput_count; i++)
+		if (autoinput[i].key != KEY_TOUCH && autoinput_on(i, now)) h |= autoinput[i].key;
+	static bool done;
+	if (autoinput_count && !done)
+	{
+		done = true;
+		for (int i = 0; i < autoinput_count && done; i++) done = autoinput[i].used && now > autoinput[i].to + 10000;
+		if (done) log_printf("Test input: done\n");
+	}
+	return h;
+}
+
+bool controls_touch(int* x, int* y)
+{
+	u64 now = autoinput_count ? osGetTime() : 0;
+	for (int i = 0; i < autoinput_count; i++)
+		if (autoinput[i].key == KEY_TOUCH && autoinput_on(i, now)) { *x = autoinput[i].x; *y = autoinput[i].y; return true; }
+	return host_touch(x, y);
 }
 
 /* ---------------------------------------------------------------- each frame */
 
 u32 buttons_held(void)
 {
-	u32 h = hidKeysHeld(), set = 0;
+	u32 h = keys_held(), set = 0;
 	for (int b = 0; b < BTN_COUNT; b++) if (h & buttons[b].key) set |= BIT(b);
 	return set;
 }
@@ -380,8 +469,10 @@ void controls_update(void)
 	rgss_keys = 0;
 	if (mode == CTL_XBOX)
 	{
+#ifdef HOST_RGSS
 		for (size_t i = 0; i < sizeof(rgss_gamepad) / sizeof(rgss_gamepad[0]); i++)
 			if (xbox_map[rgss_gamepad[i].input] & held) rgss_keys |= BIT(rgss_gamepad[i].key);
+#endif
 		return;
 	}
 	for (int k = 0; k < KEY_COUNT; k++)
@@ -390,8 +481,10 @@ void controls_update(void)
 		vk_state[control_keys[k].vk] = 0x80;
 		if (control_keys[k].vk2) vk_state[control_keys[k].vk2] = 0x80;
 	}
+#ifdef HOST_RGSS
 	for (size_t i = 0; i < sizeof(rgss_keyboard) / sizeof(rgss_keyboard[0]); i++)
 		if (vk_state[rgss_keyboard[i].vk]) rgss_keys |= BIT(rgss_keyboard[i].key);
+#endif
 }
 
 const u8* controls_vk_state(void) { return vk_state; }

@@ -35,6 +35,7 @@
 #include <mruby/numeric.h>
 #include <mruby/object.h>
 #include <mruby/opcode.h>
+#include <mruby/presym.h>
 #include <mruby/proc.h>
 #include <mruby/internal.h>
 #include <mruby/range.h>
@@ -46,7 +47,7 @@
 #include "log.h"
 
 #define CODE_BYTES (2u * 1024 * 1024)
-#define MAX_ILEN   6000        /* longer methods aren't compiled (bytes of bytecode) */
+#define MAX_ILEN   30000       /* longer methods aren't compiled (bytes of bytecode) */
 
 #define OFF_FILE   "sdmc:/rpgcia/vxace3ds/nojit"
 #define TEST_FILE  "sdmc:/rpgcia/vxace3ds/jit_test"
@@ -98,6 +99,7 @@ typedef union { CallSite call; IvSite iv; ConstSite cst; OpSite op; } Site;
 
 int jit_run(mrb_state* mrb, void* code, uint32_t* epochs);
 void jit_exit_resume(void), jit_exit_raise(void), jit_exit_switch(void), jit_exit_at(void), jit_exit_bail(void);
+void jit_s_getupvar(void), jit_s_setupvar(void), jit_s_getidx(void), jit_s_setidx(void), jit_h_aget(void);
 void jit_s_send(void), jit_s_callx(void), jit_s_blkcall(void), jit_s_return(void);
 void jit_s_getiv(void), jit_s_getconst(void), jit_s_getgv(void), jit_s_op(void), jit_s_opjump(void);
 void jit_h_bail(void), jit_h_ruby(void), jit_h_call(void), jit_h_leaf(void), jit_h_not(void), jit_h_attr(void);
@@ -144,6 +146,21 @@ AT(CallSite, niloff, SITE_NILOFF);
 AT(CallSite, room, SITE_ROOM);
 AT(CallSite, oppc, SITE_OPPC);
 AT(CallSite, next, SITE_NEXT);
+AT(struct mrb_irep, iseq, IREP_ISEQ);
+AT(struct mrb_irep, nregs, IREP_NREGS);
+AT(struct RProc, body, PROC_BODY);
+AT(struct RProc, e, PROC_ENV);
+AT(struct RProc, upper, PROC_UPPER);
+AT(mrb_callinfo, proc, CI_PROC);
+AT(struct REnv, stack, ENV_STACK);
+AT(struct REnv, mid, ENV_MID);
+AT(struct RArray, as.heap.len, ARY_HEAP_LEN);
+AT(struct RArray, as.heap.ptr, ARY_HEAP_PTR);
+AT(struct RArray, as.ary, ARY_EMBEDDED);
+AT(struct mrb_state, idx_class, MRB_IDX_CLASS);
+_Static_assert(MRB_IDX_OP_ARY_AREF == 0 && (MRB_ARY_EMBED_MASK << 12) == FL_ARY_EMBED, "arrays");
+_Static_assert(MRB_TT_PROC == TT_PROC && (MRB_PROC_ENVSET << 12) == FL_PROC_ENVSET &&
+               ((MRB_PROC_CFUNC_FL | MRB_PROC_ALIAS) << 12) == FL_PROC_OTHER, "procs");
 AT(IvSite, off, 4);
 AT(IvSite, sym, 8);
 AT(IvSite, hash, 12);
@@ -193,6 +210,9 @@ static void fill_ruby(CallSite* s, const struct RProc* p, mrb_sym mid, struct RC
 /* mruby's few hand-made ireps are in read-only memory, so there's no place to note that they're compiled. */
 static bool read_only(const mrb_irep* irep) { return (irep->flags & (MRB_IREP_NO_FREE | MRB_IREP_WRITABLE)) == MRB_IREP_NO_FREE; }
 
+/* C functions that have a quicker way here, as they were before any of the game's scripts ran. */
+static mrb_func_t aref_func, eqq_func;
+
 static const mrb_irep* this_irep(mrb_state* mrb) { return mrb->c->ci->proc->body.irep; }
 
 #define MAX_CLASSES 4   /* that one call remembers */
@@ -234,7 +254,7 @@ static void* find_handler(mrb_state* mrb, CallSite* s, mrb_value recv)
 	if (!cls) return (void*)jit_h_bail;
 	mrb_method_t m = mrb_vm_find_method(mrb, cls, &tc, s->name);
 	if (MRB_METHOD_UNDEF_P(m)) return (void*)jit_h_bail;
-	if ((m.flags & MRB_METHOD_VISIBILITY_MASK) && (s->op == OP_SEND || s->op == OP_SEND0)) return (void*)jit_h_bail;
+	if ((m.flags & MRB_METHOD_VISIBILITY_MASK) && (s->op == OP_SEND || s->op == OP_SEND0 || s->op == OP_GETIDX || s->op == OP_SETIDX)) return (void*)jit_h_bail;
 
 	if (MRB_METHOD_FUNC_P(m))
 	{
@@ -243,6 +263,7 @@ static void* find_handler(mrb_state* mrb, CallSite* s, mrb_value recv)
 		s->tc = tc;
 		s->proc = NULL;
 		if (s->n == 0 && (m.flags & MRB_MT_LEAF)) s->handler = s->u.func == mrb_bob_not ? (void*)jit_h_not : (void*)jit_h_leaf;
+		else if (s->u.func == aref_func && s->n == 1) s->handler = (void*)jit_h_aget;
 		else s->handler = (void*)jit_h_call;
 	}
 	else
@@ -349,7 +370,7 @@ static int simple_eq(mrb_state* mrb, mrb_value x, mrb_value y)
 {
 	if (mrb_symbol_p(x)) return mrb_obj_eq(mrb, x, y);
 	if (mrb_float_p(x) || mrb_integer_p(x)) return mrb_integer_p(x) && mrb_integer_p(y) ? mrb_integer(x) == mrb_integer(y) : -1;
-	mrb_sym eq = mrb_intern_lit(mrb, "==");
+	const mrb_sym eq = MRB_OPSYM(eq);
 	if (mrb_string_p(x) && mrb_string_p(y) && mrb_func_basic_p(mrb, x, eq, mrb_str_equal_m)) return mrb_str_equal(mrb, x, y);
 	return mrb_func_basic_p(mrb, x, eq, mrb_obj_equal_m) ? mrb_obj_eq(mrb, x, y) : -1;
 }
@@ -367,6 +388,11 @@ void* jit_call(mrb_state* mrb, CallSite* s, void* lr)
 		{
 			regs[a] = mrb_bool_value(mrb_obj_equal(mrb, regs[a], regs[a + 1]));
 			return lr;
+		}
+		if (s->u.func == eqq_func && s->n == 1)   /* case/when with numbers, symbols, strings...: === is == */
+		{
+			int eq = simple_eq(mrb, regs[a], regs[a + 1]);
+			if (eq >= 0) { regs[a] = mrb_bool_value(eq); return lr; }
 		}
 		poll_prof(mrb);
 		return call_func(mrb, s, s->name, s->tc, s->u.func, NULL, lr);
@@ -392,12 +418,18 @@ static void* code_of(const mrb_irep* irep) { return irep->jit_map ? irep->jit_en
 void* jit_callx(mrb_state* mrb, CallSite* s, void* lr)
 {
 	uint32_t a = s->argoff / 4;
+	if (s->op == OP_ARGARY)   /* super without a list: pass on this method's own arguments and block */
+	{
+		mrb_stack_extend(mrb, a + s->n + 2);   /* they may reach past this method's registers */
+		for (int i = 1; i <= s->n + 1; i++) regs[a + i] = regs[i];
+	}
 	mrb_callinfo* ci = mrb->c->ci;
 	ci->pc = s->retpc;
 	poll_prof(mrb);
 	struct RClass *cls, *tc;
 	mrb_sym name = s->name;
-	if (s->op == OP_SUPER)
+	const bool super = s->op == OP_SUPER || s->op == OP_ARGARY;
+	if (super)
 	{
 		tc = ci->u.env && ci->u.env->tt == MRB_TT_ENV ? ci->u.env->c : ci->u.target_class;
 		name = ci->mid;
@@ -541,31 +573,6 @@ static int op_setgv(mrb_state* mrb, OpSite* s) { mrb_gv_set(mrb, s->sym, regs[s-
 static int op_getcv(mrb_state* mrb, OpSite* s) { mrb_value v = mrb_vm_cv_get(mrb, s->sym); regs[s->a] = v; return OP_OK; }
 static int op_setcv(mrb_state* mrb, OpSite* s) { mrb_vm_cv_set(mrb, s->sym, regs[s->a]); return OP_OK; }
 
-static struct REnv* upenv(mrb_state* mrb, int up)
-{
-	const struct RProc* p = mrb->c->ci->proc;
-	while (up--) if (!(p = p->upper)) return NULL;
-	return MRB_PROC_ENV(p);
-}
-
-static int op_getupvar(mrb_state* mrb, OpSite* s)
-{
-	struct REnv* e = upenv(mrb, s->c);
-	regs[s->a] = e && s->b < MRB_ENV_LEN(e) ? e->stack[s->b] : mrb_nil_value();
-	return OP_OK;
-}
-
-static int op_setupvar(mrb_state* mrb, OpSite* s)
-{
-	struct REnv* e = upenv(mrb, s->c);
-	if (e && s->b < MRB_ENV_LEN(e))
-	{
-		e->stack[s->b] = regs[s->a];
-		mrb_write_barrier(mrb, (struct RBasic*)e);
-	}
-	return OP_OK;
-}
-
 /* ---------------------------------------------------------------- values */
 
 static int op_vm(mrb_state* mrb, OpSite* s)   /* the interpreter's own function for the instruction */
@@ -576,13 +583,24 @@ static int op_vm(mrb_state* mrb, OpSite* s)   /* the interpreter's own function 
 	return r == 0 ? OP_OK : r == 1 ? OP_RAISE : OP_BAIL;   /* VM_NEXT, VM_RAISE, or it takes a method call */
 }
 
-static int op_getidx(mrb_state* mrb, OpSite* s)
+/* [] and []= of anything but an array's element: where to go on, or NULL if it's a method to call. */
+void* jit_index(mrb_state* mrb, CallSite* s, void* lr)
 {
-	mrb_value v = regs[s->a], i = regs[s->a + 1];
-	if (mrb_integer_p(i) && mrb_array_p(v) && mrb_obj_ptr(v)->c == mrb->idx_class[MRB_IDX_OP_ARY_AREF] &&
-		(mrb_uint)mrb_integer(i) < (mrb_uint)RARRAY_LEN(v))
+	uint32_t a = s->argoff / 4;
+	mrb->c->ci->pc = s->retpc;
+	int ai = mrb_gc_arena_save(mrb);
+	int r = mrb_vxace_op(mrb, s->op, a, 0);
+	mrb_gc_arena_restore(mrb, ai);
+	return r == 0 ? lr : r == 1 ? (void*)jit_exit_raise : NULL;
+}
+
+/* x[0] */
+static int op_getidx0(mrb_state* mrb, OpSite* s)
+{
+	mrb_value v = regs[s->b];
+	if (mrb_array_p(v) && mrb_obj_ptr(v)->c == mrb->idx_class[MRB_IDX_OP_ARY_AREF] && RARRAY_LEN(v) > 0)
 	{
-		regs[s->a] = RARRAY_PTR(v)[mrb_integer(i)];
+		regs[s->a] = RARRAY_PTR(v)[0];
 		return OP_OK;
 	}
 	return op_vm(mrb, s);
@@ -691,6 +709,24 @@ static void* op_enter(mrb_state* mrb, OpSite* s)
 	if (op_vm(mrb, s) != OP_OK) return (void*)jit_exit_raise;
 	const mrb_irep* irep = this_irep(mrb);
 	uint32_t off = irep->jit_map[mrb->c->ci->pc - irep->iseq];
+	return off ? (void*)(irep->jit_code + off) : (void*)jit_exit_resume;
+}
+
+/* The same for the usual case: some optional arguments, nothing else out of the ordinary. */
+static void* op_enter_opt(mrb_state* mrb, OpSite* s)
+{
+	mrb_callinfo* ci = mrb->c->ci;
+	const mrb_irep* irep = ci->proc->body.irep;
+	const int req = MRB_ASPEC_REQ(s->a), len = req + MRB_ASPEC_OPT(s->a), n = ci->n;
+	mrb_value* r = ci->stack;
+	if (ci->kw || n < req || n > len || (!MRB_PROC_STRICT_P(ci->proc) && n == 1 && len > 1)) return op_enter(mrb, s);
+	mrb_value blk = r[n + 1];
+	for (int i = n + 1; i <= len; i++) r[i] = mrb_nil_value();
+	r[len + 1] = blk;
+	for (int i = len + 2; i < irep->nlocals; i++) r[i] = mrb_nil_value();
+	ci->n = len;
+	ci->pc = s->nextpc + (n - req) * 3;   /* past the default values of those given */
+	uint32_t off = irep->jit_map[ci->pc - irep->iseq];
 	return off ? (void*)(irep->jit_code + off) : (void*)jit_exit_resume;
 }
 
@@ -838,11 +874,12 @@ static size_t site_bytes(uint32_t insn)
 	switch (insn)
 	{
 	case OP_SEND: case OP_SEND0: case OP_SSEND: case OP_SSEND0: case OP_SENDB: case OP_SSENDB: case OP_SUPER: case OP_BLKCALL:
+	case OP_GETIDX: case OP_SETIDX:
 		return sizeof(CallSite);
 	case OP_GETIV: return sizeof(IvSite);
 	case OP_GETCONST: return sizeof(ConstSite);
-	case OP_ENTER: case OP_LOADL: case OP_SETGV: case OP_SETIV: case OP_GETCV: case OP_SETCV: case OP_GETMCNST: case OP_GETUPVAR:
-	case OP_SETUPVAR: case OP_GETIDX: case OP_GETIDX0: case OP_SETIDX: case OP_DIV: case OP_BLKPUSH: case OP_ARGARY: case OP_ARRAY:
+	case OP_ENTER: case OP_LOADL: case OP_SETGV: case OP_SETIV: case OP_GETCV: case OP_SETCV: case OP_GETMCNST:
+	case OP_GETIDX0: case OP_DIV: case OP_BLKPUSH: case OP_ARGARY: case OP_ARRAY:
 	case OP_ARRAY2: case OP_BLOCK: case OP_LAMBDA: case OP_STRING: case OP_ADD: case OP_SUB: case OP_MUL: case OP_ADDI: case OP_SUBI:
 	case OP_ADDILV: case OP_SUBILV: case OP_EQ: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
 		return sizeof(OpSite);
@@ -861,9 +898,22 @@ static Site* take_site(uint32_t insn)
 	return s;
 }
 
+static void fill_site(CallSite* s, uint32_t insn, const mrb_code* op, const mrb_code* next, uint32_t a, uint32_t n, mrb_sym name)
+{
+	s->retpc = next;
+	s->oppc = op;
+	s->argoff = a * 4;
+	s->niloff = (n + 1) * 4;
+	s->op = insn;
+	s->n = n;
+	s->w0 = n;   /* for a yield's frame; calls set it with the method they find */
+	s->name = name;
+}
+
 static mrb_bool compile(mrb_state* mrb, mrb_irep* irep)
 {
-	if (full || read_only(irep) || irep->ilen > MAX_ILEN || irep->jit_map) return FALSE;
+	if (full || read_only(irep) || irep->jit_map) return FALSE;
+	if (irep->ilen > MAX_ILEN) { log_printf("JIT: %lu bytes of bytecode are too many, left to the interpreter\n", (unsigned long)irep->ilen); return FALSE; }
 	const mrb_code *iseq = irep->iseq, *end = iseq + irep->ilen;
 	if (CODE_END - cp < 64 * 1024) { full = true; log_printf("JIT: code memory is full\n"); return FALSE; }
 
@@ -991,10 +1041,49 @@ static mrb_bool compile(mrb_state* mrb, mrb_irep* irep)
 		case OP_GETCV: C_OP(op_getcv); o->sym = irep->syms[b]; break;
 		case OP_SETCV: C_OP(op_setcv); o->sym = irep->syms[b]; break;
 		case OP_GETMCNST: C_OP(op_getmcnst); o->sym = irep->syms[b]; break;
-		case OP_GETUPVAR: C_OP(op_getupvar); break;
-		case OP_SETUPVAR: C_OP(op_setupvar); break;
-		case OP_GETIDX: C_OP(op_getidx); break;
-		case OP_GETIDX0: case OP_SETIDX: case OP_DIV: case OP_BLKPUSH: case OP_ARGARY: C_OP(op_vm); break;
+		case OP_GETUPVAR: load_const(2, c); load_const(3, b); emit_bl(jit_s_getupvar); STORE(a); break;
+		case OP_SETUPVAR: LOAD(a); load_const(2, c); load_const(3, b); emit_bl(jit_s_setupvar); r0 = -1; break;
+		case OP_GETIDX: case OP_SETIDX:
+		{
+			CallSite* s = &take_site(insn)->call;
+			fill_site(s, insn, op, next, a, insn == OP_GETIDX ? 1 : 2, insn == OP_GETIDX ? MRB_OPSYM(aref) : MRB_OPSYM(aset));
+			LOAD(a);
+			load_const(1, (uint32_t)s);
+			emit_bl(insn == OP_GETIDX ? jit_s_getidx : jit_s_setidx);
+			r0 = -1;
+			break;
+		}
+		case OP_GETIDX0: C_OP(op_getidx0); break;
+		case OP_DIV: C_OP(op_vm); break;
+		case OP_BLKPUSH:
+		{
+			if (b & 0xf) { C_OP(op_vm); break; }   /* the block given to a method around this block */
+			ldreg(0, (b >> 11 & 0x3f) + (b >> 10 & 1) + (b >> 5 & 0x1f) + (b >> 4 & 1) + 1);
+			emit(0xE3500000);               /* cmp r0, #0 */
+			uint32_t* given = emit_hole(C_NE);
+			emit_bail(op);                  /* none: the interpreter raises */
+			patch(given, cp);
+			STORE(a);
+			break;
+		}
+		case OP_ARGARY:
+		{
+			/* super without a list, in a method with only plain arguments: no need to pack them in an array */
+			uint32_t n = b >> 11 & 0x3f;
+			if ((b & 0x7ff) == 0 && n < 15 && next < end && next[0] == OP_SUPER && next[1] == a - 1 && next[2] == 15 && !is_target[next - iseq])
+			{
+				CallSite* s = &((Site*)next_site)->call;
+				next_site += sizeof(CallSite);   /* the room OP_SUPER would have taken; ARGARY's own isn't used */
+				next += type_len[T_BB];
+				pc = next;
+				fill_site(s, OP_ARGARY, op, next, a - 1, n, 0);
+				load_const(1, (uint32_t)s);
+				emit_bl(jit_s_callx);
+				r0 = -1;
+			}
+			else C_OP(op_vm);
+			break;
+		}
 		case OP_ARRAY: c = b; b = a; C_OP(op_array); break;
 		case OP_ARRAY2: C_OP(op_array); break;
 		case OP_BLOCK: case OP_LAMBDA: C_OP(op_lambda); break;
@@ -1031,13 +1120,7 @@ static mrb_bool compile(mrb_state* mrb, mrb_irep* irep)
 			uint32_t n = insn == OP_SSEND0 || insn == OP_SEND0 ? 0 : own_args ? b : c;
 			if (n >= 15) { BAIL(); break; }   /* packed or keyword arguments */
 			CallSite* s = &take_site(insn)->call;
-			s->retpc = next;
-			s->oppc = op;
-			s->argoff = a * 4;
-			s->niloff = (n + 1) * 4;
-			s->op = insn;
-			s->n = n;
-			s->name = own_args ? 0 : irep->syms[b];
+			fill_site(s, insn, op, next, a, n, own_args ? 0 : irep->syms[b]);
 			if (insn == OP_SSEND || insn == OP_SSEND0) { LOAD(0); streg(0, a); }
 			else if (insn == OP_SEND || insn == OP_SEND0) LOAD(a);
 			load_const(1, (uint32_t)s);
@@ -1053,7 +1136,8 @@ static mrb_bool compile(mrb_state* mrb, mrb_irep* irep)
 			if ((a & ~0x7c0001u) != 0 || req >= 15)
 			{
 				SITE(NULL);
-				o->fn.jump = op_enter;
+				const uint32_t plain = 0x1f << 18 | 0x1f << 13 | 1;   /* required, optional, block */
+				o->fn.jump = (a & ~plain) == 0 && req + MRB_ASPEC_OPT(a) < 15 ? op_enter_opt : op_enter;
 				load_const(1, (uint32_t)o);
 				emit_bl(jit_s_opjump);
 				dead = true;
@@ -1197,6 +1281,7 @@ static mrb_bool compile(mrb_state* mrb, mrb_irep* irep)
 	}
 	if (failed)
 	{
+		log_printf("JIT: couldn't compile %lu bytes of bytecode, left to the interpreter\n", (unsigned long)irep->ilen);
 		cp = base;
 		free(map);
 		free(sites);
@@ -1273,8 +1358,13 @@ static void write_test_file(const char* text)
 	fclose(f);
 }
 
-void jit_init(void)
+void jit_init(mrb_state* mrb)
 {
+	aref_func = mrb->idx_builtin[MRB_IDX_OP_ARY_AREF].as.func;
+	struct RClass* c = mrb->integer_class;
+	mrb_method_t m = mrb_vm_find_method(mrb, c, &c, MRB_OPSYM(eqq));
+	if (!MRB_METHOD_UNDEF_P(m) && MRB_METHOD_FUNC_P(m)) eqq_func = MRB_METHOD_FUNC(m);
+
 	if (file_exists(OFF_FILE)) { log_printf("JIT: off, because " OFF_FILE " exists\n"); return; }
 
 	Handle process;

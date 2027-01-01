@@ -17,6 +17,7 @@
 
 #include "controls.h"
 #include "ctlpanel.h"
+#include "heapcheck.h"
 #include "loadscreen.h"
 #include "jit.h"
 #include "log.h"
@@ -26,6 +27,7 @@
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
 #include "rgss/input.h"
+#include "rgss/zoom.h"
 
 /* GPU commands of one frame. Each switch to another texture takes about 200 bytes. */
 #define GPU_COMMAND_BYTES (1024 * 1024)
@@ -36,8 +38,10 @@
 
 static C3D_RenderTarget* top;
 static C3D_Tex game_tex, frozen_tex;
+static GPU_TEXCOLOR frame_fmt = GPU_RGBA8;   /* GPU_RGB565 when a 32-bit frame doesn't fit in VRAM */
 static C3D_RenderTarget* game_target;
 static int tex_w, tex_h;
+static int target_h;   /* rows of the frame textures that exist and are drawn to; tex_h is only how the GPU counts */
 static bool targets_ready, frozen;
 static C3D_Tex map_tex;   /* a running transition's picture, as alpha, at half the screen's size */
 static float map_vague;
@@ -58,7 +62,7 @@ static int list_count, list_cap;
 /* What to draw this frame, in order. */
 typedef struct
 {
-	enum { CMD_QUAD, CMD_RECT, CMD_CLIP, CMD_BLEND, CMD_TONE } op;
+	enum { CMD_QUAD, CMD_RECT, CMD_CLIP, CMD_BLEND, CMD_TONE, CMD_ZOOM } op;
 	union
 	{
 		Quad quad;
@@ -66,6 +70,7 @@ typedef struct
 		Clip clip;   /* for the quads that follow */
 		int blend;
 		Tint tone;
+		bool zoom;   /* whether what follows is on the zoomed map (job.view) */
 	};
 } Cmd;
 static Cmd* cmds;
@@ -75,8 +80,11 @@ static Clip list_clip;
 static Tint list_tone;
 static float list_gray;   /* from the viewports over what is being listed */
 static unsigned next_serial;
+static ZoomView view;     /* of the list so far; the helper thread reads it too */
+static bool list_zoom;
 
 /* Without mruby there are no bitmaps; bitmap.c overrides this when linked. */
+__attribute__((weak)) void zoom_frame(Drawable** l, int n, ZoomView* v) { (void)l; (void)n; v->on = false; }
 __attribute__((weak)) void bitmap_free_pending(void) {}
 __attribute__((weak)) bool bitmap_free_linear(size_t need) { (void)need; return false; }
 
@@ -98,25 +106,51 @@ static void destroy_targets(void)
 	targets_ready = false;
 }
 
+/* A texture of which only the first target_h rows have memory. Nothing may sample below them. */
+static bool frame_tex_init(C3D_Tex* tex, GPU_TEXCOLOR fmt, bool vram)
+{
+	size_t size = (size_t)tex_w * target_h * (fmt == GPU_RGBA8 ? 4 : 2);
+	void* data = vram ? vramAlloc(size) : linearAlloc(size);
+	if (!data) return false;
+	memset(tex, 0, sizeof(*tex));
+	tex->data = data;
+	tex->fmt = fmt;
+	tex->size = size;
+	tex->width = (u16)tex_w;
+	tex->height = (u16)tex_h;
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	return true;
+}
+
 static bool create_targets(void)
 {
 	tex_w = pow2(screen_w);
 	tex_h = pow2(screen_h);
+	/* Only as tall as the game, plus a few rows for the filter at the edge. This saves memory, and a New 3DS
+	 * drew nothing in the top 128 rows of an 800x608 game when its target was the whole 1024x1024 texture. */
+	target_h = (screen_h + 15) & ~7;
+	if (target_h > tex_h) target_h = tex_h;
 	/* Render targets must live in VRAM. The frozen copy is only sampled, so ordinary memory
 	 * does (VRAM is just 6 MB); freeze fills it with a straight copy of the finished frame. */
-	if (!C3D_TexInitVRAM(&game_tex, tex_w, tex_h, GPU_RGBA8))
+	frame_fmt = GPU_RGBA8;
+	if (!frame_tex_init(&game_tex, GPU_RGBA8, true))
 	{
-		log_printf("No VRAM for a %dx%d frame texture\n", tex_w, tex_h);
-		return false;
+		/* VRAM is two banks of 3 MB, so a screen above about 1024x700 doesn't fit at 32 bits. The frame is
+		 * shown scaled down on the 400x240 top screen, where the colour depth lost at 16 barely shows. */
+		if (!frame_tex_init(&game_tex, GPU_RGB565, true))
+		{
+			log_printf("No VRAM for a %dx%d frame texture\n", tex_w, target_h);
+			return false;
+		}
+		frame_fmt = GPU_RGB565;
 	}
-	if (!C3D_TexInit(&frozen_tex, tex_w, tex_h, GPU_RGBA8))
+	log_printf("Screen %dx%d: %d-bit frame texture, %dx%d at %p\n", screen_w, screen_h, frame_fmt == GPU_RGBA8 ? 32 : 16, tex_w, target_h, game_tex.data);
+	if (!frame_tex_init(&frozen_tex, frame_fmt, false))
 	{
 		log_printf("No memory for the frozen-frame texture\n");
 		C3D_TexDelete(&game_tex);
 		return false;
 	}
-	C3D_TexSetFilter(&game_tex, GPU_LINEAR, GPU_LINEAR);
-	C3D_TexSetFilter(&frozen_tex, GPU_LINEAR, GPU_LINEAR);
 	game_target = C3D_RenderTargetCreateFromTex(&game_tex, GPU_TEXFACE_2D, 0, -1);
 	if (!game_target)
 	{
@@ -125,6 +159,7 @@ static bool create_targets(void)
 		C3D_TexDelete(&frozen_tex);
 		return false;
 	}
+	game_target->frameBuf.height = (u16)target_h;
 	targets_ready = true;
 	return true;
 }
@@ -300,6 +335,24 @@ void graphics_set_tone(const Tint* tone)
 	if (c) c->tone = list_tone = t;
 }
 
+/* Whether the things that follow are on the zoomed map. Their coordinates stay the game's own. */
+static void set_zoom(bool on)
+{
+	if (on == list_zoom) return;
+	Cmd* c = add_cmd(CMD_ZOOM);
+	if (c) list_zoom = c->zoom = on;
+}
+
+/* An area of the screen, in the coordinates of the zoomed map, and the other way around. */
+static Clip to_map(const Clip* a)
+{
+	return (Clip){ view.x + a->x0 / view.scale_x, view.y + a->y0 / view.scale_y, view.x + a->x1 / view.scale_x, view.y + a->y1 / view.scale_y };
+}
+static Clip to_screen(const Clip* a)
+{
+	return (Clip){ (a->x0 - view.x) * view.scale_x, (a->y0 - view.y) * view.scale_y, (a->x1 - view.x) * view.scale_x, (a->y1 - view.y) * view.scale_y };
+}
+
 void graphics_draw_quad(const Quad* q, const Clip* clip)
 {
 	if (q->angle == 0 && (q->x >= clip->x1 || q->y >= clip->y1 || q->x + q->w <= clip->x0 || q->y + q->h <= clip->y0)) return;
@@ -419,6 +472,20 @@ static void gpu_tone(const Tint* tone)
 	if (was && !tone_stale) set_stages();
 }
 
+static bool gpu_zoomed;
+
+static void gpu_zoom(bool on)
+{
+	C2D_Flush();
+	C2D_ViewReset();
+	if (on)
+	{
+		C2D_ViewTranslate(-view.x * view.scale_x, -view.y * view.scale_y);
+		C2D_ViewScale(view.scale_x, view.scale_y);
+	}
+	gpu_zoomed = on;
+}
+
 static void gpu_quad(const Quad* q, const Clip* clip)
 {
 	Tex3DS_SubTexture sub;
@@ -455,12 +522,14 @@ static void gpu_quad(const Quad* q, const Clip* clip)
 	for (int i = 0; i < 4; i++) { tint.corners[i].color = q->tint_color; tint.corners[i].blend = q->tint_blend; }
 	C2D_Image img = { q->tex, &sub };
 	/* Turned pictures can't be cut to the clip area beforehand, so the GPU does it. */
-	bool cut = q->angle != 0 && (clip->x0 > 0 || clip->y0 > 0 || clip->x1 < screen_w || clip->y1 < screen_h);
+	Clip c = q->angle != 0 && gpu_zoomed ? to_screen(clip) : *clip;
+	bool cut = q->angle != 0 && (c.x0 > 0.5f || c.y0 > 0.5f || c.x1 < screen_w - 0.5f || c.y1 < screen_h - 0.5f);
 	if (cut)
 	{
-		if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1) return;
+		c = (Clip){ fmaxf(c.x0, 0), fmaxf(c.y0, 0), fminf(c.x1, screen_w), fminf(c.y1, screen_h) };
+		if (c.x0 >= c.x1 || c.y0 >= c.y1) return;
 		C2D_Flush();
-		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)clip->x0, (u32)(tex_h - clip->y1), (u32)clip->x1, (u32)(tex_h - clip->y0));
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)c.x0, (u32)(target_h - c.y1), (u32)c.x1, (u32)(target_h - c.y0));
 	}
 	C2D_DrawImage(img, &p, &tint);
 	if (tone_stale)
@@ -488,7 +557,8 @@ static bool gpu_has_room(void)
 
 static void gpu_list(void)
 {
-	C2D_TargetClear(game_target, BLACK);
+	/* citro2d puts the colour in RGBA8's order whatever the target's format; BLACK would be blue in RGB565. */
+	C2D_TargetClear(game_target, frame_fmt == GPU_RGBA8 ? BLACK : 0);
 	C2D_SceneBegin(game_target);
 	gpu_blend(0);
 	Clip clip = { 0, 0, 0, 0 };
@@ -501,6 +571,7 @@ static void gpu_list(void)
 		case CMD_CLIP: clip = c->clip; break;
 		case CMD_BLEND: gpu_blend(c->blend); break;
 		case CMD_TONE: gpu_tone(&c->tone); break;
+		case CMD_ZOOM: gpu_zoom(c->zoom); break;
 		case CMD_RECT:
 		{
 			const Clip* a = &c->rect.area;
@@ -516,6 +587,7 @@ static void gpu_list(void)
 		}
 		}
 	gpu_tone(&(Tint){ 0, 0, 0, 0 });
+	if (gpu_zoomed) gpu_zoom(false);
 }
 
 /* ---------------------------------------------------------------- scene */
@@ -536,7 +608,7 @@ static Drawable** take_scratch(int n)
 /* A viewport's grey applies to the finished picture below it, whatever that belongs to. Here it's given to the
  * things drawn before it instead, which comes to the same: each is drawn greyer where that viewport covers it. */
 #define MAX_GRAYS 16
-static struct { Clip area; float gray; } grays[MAX_GRAYS];   /* bottom to top */
+static struct { Clip area; float gray; } grays[MAX_GRAYS];   /* bottom to top; areas of the screen, after zooming */
 static int ngrays;
 
 /* Draws d (or, if effects, its viewport effects) inside clip, under grays[from..]. */
@@ -545,7 +617,8 @@ static void draw_under(Drawable* d, bool effects, float ox, float oy, const Clip
 	if (clip->x0 >= clip->x1 || clip->y0 >= clip->y1) return;
 	for (int i = from; i < ngrays; i++)
 	{
-		const Clip* a = &grays[i].area;
+		Clip there = list_zoom ? to_map(&grays[i].area) : grays[i].area;
+		const Clip* a = &there;
 		Clip in = { fmaxf(clip->x0, a->x0), fmaxf(clip->y0, a->y0), fminf(clip->x1, a->x1), fminf(clip->y1, a->y1) };
 		if (in.x0 >= in.x1 || in.y0 >= in.y1) continue;
 		draw_under(d, effects, ox, oy, &(Clip){ clip->x0, clip->y0, clip->x1, in.y0 }, i + 1, gray);
@@ -580,13 +653,25 @@ static bool viewport_shown(Drawable* vp, const Clip* screen, Clip* area, float* 
 	return area->x0 < area->x1 && area->y0 < area->y1;
 }
 
+static Clip full_screen, map_screen;   /* the limits for things on the screen and on the zoomed map */
+static const Clip* limits_of(const Drawable* d) { return view.on && d->on_map ? &map_screen : &full_screen; }
+
 /* first_gray: the first of grays[] that isn't below this viewport. */
 static void render_viewport(Drawable* vp, const Clip* screen, Drawable** children, int nchildren, int first_gray)
 {
 	Clip area;
 	float ox, oy;
 	if (!viewport_shown(vp, screen, &area, &ox, &oy)) return;
-	for (int i = 0; i < nchildren; i++) draw_under(children[i], false, ox, oy, &area, first_gray, 0);
+	for (int i = 0; i < nchildren; i++)
+	{
+		/* Something on the map in a viewport that isn't, or the other way around: only the limits differ. */
+		Clip limits = area;
+		bool on_map = view.on && children[i]->on_map;
+		set_zoom(on_map);
+		if (on_map != (view.on && vp->on_map) && !viewport_shown(vp, on_map ? &map_screen : &full_screen, &limits, &ox, &oy)) continue;
+		draw_under(children[i], false, ox, oy, &limits, first_gray, 0);
+	}
+	set_zoom(view.on && vp->on_map);
 	if (vp->viewport_gray && vp->viewport_gray(vp) > 0) first_gray++;   /* its own colours go on after its grey */
 	if (vp->viewport_effects) draw_under(vp, true, 0, 0, &area, first_gray, 0);
 }
@@ -599,7 +684,10 @@ static void record_scene(void)
 	list_clip = (Clip){ 0, 0, 0, 0 };
 	list_tone = (Tint){ 0, 0, 0, 0 };
 	list_gray = 0;
-	Clip screen = { 0, 0, (float)screen_w, (float)screen_h };
+	zoom_frame(list, list_count, &view);
+	list_zoom = false;
+	full_screen = (Clip){ 0, 0, (float)screen_w, (float)screen_h };
+	map_screen = view.on ? (Clip){ view.x, view.y, view.x + view.w, view.y + view.h } : full_screen;
 
 	/* Top level: viewports and viewport-less drawables, by z. Children are grouped after them. */
 	Drawable** all = take_scratch(list_count * 2 + 1);
@@ -614,7 +702,8 @@ static void record_scene(void)
 	for (int t = 0; t < ntop && ngrays < MAX_GRAYS; t++)
 	{
 		float ox, oy, gray = all[t]->is_viewport && all[t]->viewport_gray ? all[t]->viewport_gray(all[t]) : 0;
-		if (gray <= 0 || !viewport_shown(all[t], &screen, &grays[ngrays].area, &ox, &oy)) continue;
+		if (gray <= 0 || !viewport_shown(all[t], limits_of(all[t]), &grays[ngrays].area, &ox, &oy)) continue;
+		if (view.on && all[t]->on_map) grays[ngrays].area = to_screen(&grays[ngrays].area);
 		grays[ngrays++].gray = gray;
 	}
 
@@ -624,20 +713,22 @@ static void record_scene(void)
 		Drawable* d = all[t];
 		if (!d->is_viewport)
 		{
-			draw_under(d, false, 0, 0, &screen, first_gray, 0);
+			set_zoom(view.on && d->on_map);
+			draw_under(d, false, 0, 0, limits_of(d), first_gray, 0);
 			continue;
 		}
 		int nk = 0;
 		for (int i = 0; i < list_count; i++)
 			if (list[i]->viewport == d) kids[nk++] = list[i];
 		qsort(kids, nk, sizeof(Drawable*), by_z);
-		render_viewport(d, &screen, kids, nk, first_gray);
+		render_viewport(d, limits_of(d), kids, nk, first_gray);
 		Clip area;
 		float ox, oy;
-		if (first_gray < ngrays && d->viewport_gray && d->viewport_gray(d) > 0 && viewport_shown(d, &screen, &area, &ox, &oy)) first_gray++;
+		if (first_gray < ngrays && d->viewport_gray && d->viewport_gray(d) > 0 && viewport_shown(d, limits_of(d), &area, &ox, &oy)) first_gray++;
 	}
 	graphics_set_tone(NULL);
 	graphics_set_blend(0);
+	set_zoom(false);
 }
 
 static void game_image(C3D_Tex* tex, Tex3DS_SubTexture* sub, C2D_Image* img)
@@ -683,7 +774,7 @@ static void game_rect(C2D_DrawParams* p)
  * on top at overlay_alpha (0..1), in the order map_tex gives if `map`, then apply brightness. */
 static struct
 {
-	bool scene, map;
+	bool scene, map, hold;
 	C3D_Tex *base, *overlay;
 	float overlay_alpha;
 	int brightness;
@@ -761,16 +852,27 @@ static void draw_frame(void* arg)
 	u64 t = svcGetSystemTick();
 	current_blend = -1;
 	if (job.scene) gpu_list();
-	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
-	C3D_FrameEnd(0);
+	if (!job.hold) present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
+	C3D_FrameEnd(0);   /* shows nothing new if the top screen wasn't drawn to */
 	job.ticks = svcGetSystemTick() - t;
 }
 
 /* Shows the last frame again (after the screen size changed while the game is paused). */
+static void begin_frame(void);
+static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, bool map);
+
 void graphics_reshow(void)
 {
 	worker_wait();
-	if (!job.base) return;
+	if (!job.base || job.hold) return;
+	if (job.scene && !frozen)   /* draw it again: the size and the zoom decide what shows of the map */
+	{
+		begin_frame();
+		record_scene();
+		submit_frame(true, &game_tex, job.overlay, job.overlay_alpha, job.map);
+		worker_wait();
+		return;
+	}
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	current_blend = -1;
 	present(job.base, job.overlay, job.overlay_alpha, job.map, job.brightness);
@@ -780,6 +882,10 @@ void graphics_reshow(void)
 /* Sends off the frame begin_frame started. */
 static void submit_frame(bool scene, C3D_Tex* base, C3D_Tex* overlay, float overlay_alpha, bool map)
 {
+	/* Until the game has something to draw, the pug stays (bootpug.h). */
+	static bool shown;
+	job.hold = !shown && (!scene || cmd_count == 0);
+	shown = !job.hold;
 	job.map = map;
 	job.scene = scene;
 	job.base = base;
@@ -847,6 +953,7 @@ bool graphics_update(void)
 {
 	u64 t0 = svcGetSystemTick();
 	worker_wait();   /* aptMainLoop may hand the GPU to the HOME Menu */
+	heapcheck("after the scripts, before the HOME Menu");
 	t_helper += job.ticks;
 	job.ticks = 0;
 	if (!aptMainLoop()) return false;
@@ -864,6 +971,7 @@ bool graphics_update(void)
 	frame_count++;
 	log_screen_update();
 	input_poll();
+	heapcheck("at the end of a frame");
 	pgo_update();
 	if (ctlpanel_update())   /* the game was paused: don't count that as a slow frame */
 	{
@@ -882,21 +990,41 @@ static void finish_frame(void)   /* wait until the GPU has drawn the last frame 
 	C3D_FrameEnd(0);
 }
 
+void graphics_wait_idle(void)
+{
+	finish_frame();
+	/* The screen takes the new buffer at the next VBlank. */
+	gspWaitForVBlank();
+	gspWaitForVBlank();
+}
+
 void graphics_snap(uint8_t* px)
 {
 	if (!frozen) finish_frame();
 	/* 8x8 tiles with pixels in Morton order, as in bitmap.c's swizzle_rows */
-	const u32* src = frozen ? frozen_tex.data : game_tex.data;
+	const void* data = frozen ? frozen_tex.data : game_tex.data;
 	for (int y = 0; y < screen_h; y++)
 	{
 		const u32 base = ((y >> 3) * (tex_w >> 3)) << 6;
 		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
 		for (int x = 0; x < screen_w; x++, px += 4)
 		{
-			u32 c = src[base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits)];
-			px[0] = c >> 24;
-			px[1] = c >> 16;
-			px[2] = c >> 8;
+			u32 i = base + ((x >> 3) << 6) + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2) | ybits);
+			if (frame_fmt == GPU_RGB565)
+			{
+				u32 c = ((const u16*)data)[i];
+				u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+				px[0] = (r << 3) | (r >> 2);
+				px[1] = (g << 2) | (g >> 4);
+				px[2] = (b << 3) | (b >> 2);
+			}
+			else
+			{
+				u32 c = ((const u32*)data)[i];
+				px[0] = c >> 24;
+				px[1] = c >> 16;
+				px[2] = c >> 8;
+			}
 			px[3] = 255;
 		}
 	}
@@ -933,7 +1061,8 @@ bool graphics_transition(int duration) { return crossfade(duration, false); }
 bool graphics_transition_map(int duration, const uint8_t* px, int w, int h, int vague)
 {
 	int mw = screen_w / 2, mh = screen_h / 2;
-	if (!frozen || duration < 1 || !C3D_TexInit(&map_tex, pow2(mw), pow2(mh), GPU_A8)) return crossfade(duration, false);
+	/* the mask goes in the frame's alpha, which a 16-bit frame hasn't got: crossfade instead */
+	if (!frozen || duration < 1 || frame_fmt != GPU_RGBA8 || !C3D_TexInit(&map_tex, pow2(mw), pow2(mh), GPU_A8)) return crossfade(duration, false);
 	u8* out = map_tex.data;
 	for (int y = 0; y < mh; y++)
 		for (int x = 0; x < mw; x++)

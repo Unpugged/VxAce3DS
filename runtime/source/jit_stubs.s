@@ -152,6 +152,31 @@ FUNC jit_h_ruby                 @ a Ruby method: push its frame and jump to its 
 	str	r0, [r12, r2]
 	b	1b
 
+@ The element of an array: r0 = array, r1 = site. Goes to \other if the index isn't a whole number inside it.
+	.macro	ARY_ELEMENT other
+	ldr	r12, [r1, #SITE_ARGOFF]
+	add	r12, r6, r12
+	ldr	r3, [r12, #4]           @ index
+	tst	r3, #1
+	beq	\other
+	ldr	r2, [r0, #4]
+	ands	r9, r2, #FL_ARY_EMBED
+	lsrne	r9, r9, #12             @ up to 3 elements are in the object: length + 1
+	subne	r9, r9, #1
+	addne	r10, r0, #ARY_EMBEDDED
+	ldreq	r9, [r0, #ARY_HEAP_LEN]
+	ldreq	r10, [r0, #ARY_HEAP_PTR]
+	asr	r3, r3, #1
+	cmp	r3, r9
+	bcs	\other                 @ past the end, or negative
+	ldr	r0, [r10, r3, lsl #2]
+	str	r0, [r12]
+	bx	lr
+	.endm
+
+FUNC jit_h_aget                 @ Array#[] with one argument, called as a method
+	ARY_ELEMENT jit_h_call
+
 FUNC jit_h_call                 @ a C function, or anything jit_call does in C
 	mov	r0, r4
 	mov	r2, lr
@@ -213,9 +238,107 @@ FUNC jit_s_callx
 	RELOAD
 	bx	r3
 
-@ yield: r1 = site
-FUNC jit_s_blkcall
+@ x[i] and x[i] = y: r0 = x, r1 = site
+FUNC jit_s_getidx
+	tst	r0, #3
+	bne	jit_s_send              @ a method call
+	cmp	r0, #QUNDEF
+	bls	jit_s_send
+	ldr	r3, =MRB_IDX_CLASS
+	ldr	r2, [r0]
+	ldr	r3, [r4, r3]
+	cmp	r2, r3
+	bne	jit_s_setidx
+	ARY_ELEMENT jit_s_setidx
+
+FUNC jit_s_setidx               @ what the interpreter does without a call goes through C
+	mov	r10, r1
+	mov	r11, lr
 	mov	r0, r4
+	mov	r2, lr
+	bl	jit_index               @ returns where to go on, or 0: a method call
+	mov	r3, r0
+	RELOAD
+	cmp	r3, #0
+	bxne	r3
+	mov	r1, r10
+	mov	lr, r11
+	ldr	r12, [r1, #SITE_ARGOFF]
+	ldr	r0, [r6, r12]
+	b	jit_s_send
+	.ltorg
+
+@ yield: r1 = site
+@ An ordinary block, with room for its frame, starts here. The rest goes through C.
+FUNC jit_s_blkcall
+	ldr	r12, [r1, #SITE_ARGOFF]
+	ldr	r0, [r6, r12]
+	tst	r0, #3
+	bne	9f
+	cmp	r0, #QUNDEF
+	bls	9f
+	ldr	r2, [r0, #4]
+	and	r3, r2, #0xff
+	cmp	r3, #TT_PROC
+	bne	9f
+	tst	r2, #FL_PROC_OTHER
+	bne	9f
+	tst	r2, #FL_PROC_ENVSET
+	beq	9f
+	ldr	r2, [r7, #CTX_CIEND]
+	add	r3, r5, #CI_SIZE
+	cmp	r3, r2
+	bcs	9f
+	ldr	r10, [r7, #CTX_SVARS]
+	cmp	r10, #0
+	beq	2f
+	ldr	r2, [r7, #CTX_CIBASE]   @ the new frame starts without special variables
+	sub	r2, r3, r2
+	lsr	r2, r2, #3
+	mov	r9, #0
+	str	r9, [r10, r2]
+2:
+	ldr	r9, [r0, #PROC_BODY]
+	cmp	r9, #0
+	beq	9f
+	ldrh	r10, [r9, #IREP_NREGS]
+	ldr	r2, [r7, #CTX_STEND]
+	add	r12, r6, r12            @ the block's registers
+	add	r10, r12, r10, lsl #2   @ and their end
+	cmp	r10, r2
+	bcs	9f
+	ldr	r2, [r1, #SITE_RETPC]
+	str	r2, [r5, #CI_PC]
+	mov	r5, r3
+	mov	r6, r12
+	ldr	r12, [r0, #PROC_ENV]
+	ldr	r2, [r1, #SITE_N]
+	ldr	r3, [r12, #ENV_MID]
+	str	r2, [r5]                @ argument count and flags
+	str	r3, [r5, #4]
+	str	r0, [r5, #8]
+	ldr	r3, [r9, #IREP_ISEQ]
+	mov	r0, #0
+	str	r0, [r5, #CI_BLK]
+	str	r6, [r5, #CI_STACK]
+	str	r3, [r5, #CI_PC]
+	ldr	r3, [r12]               @ the class methods are defined in
+	str	lr, [r5, #CI_NATIVE_RET]
+	str	r3, [r5, #CI_U]
+	str	r5, [r7, #CTX_CI]
+	ldr	r3, [r12, #ENV_STACK]
+	add	r2, r6, r2, lsl #2
+	ldr	r3, [r3]
+	add	r2, r2, #4              @ after self and the arguments, all is nil
+	str	r3, [r6]                @ self
+1:	cmp	r2, r10
+	strcc	r0, [r2], #4
+	bcc	1b
+	ldr	r3, [r9, #IREP_JIT_ENTRY]
+	cmp	r3, #0
+	beq	jit_exit_resume         @ not compiled (yet)
+	bx	r3
+9:	mov	r0, r4
 	mov	r2, lr
 	bl	jit_blkcall
 	mov	r3, r0
@@ -253,6 +376,46 @@ FUNC jit_s_return
 	bx	r3
 
 @ ------------------------------------------------------------------ variables and constants
+@ The environment of a block's outer variables: r2 = how many blocks further out, r3 = which variable.
+@ Leaves the environment in r12 and its variables in r10. Goes to \none if there's no such variable.
+	.macro	UPVAR none
+	ldr	r12, [r5, #CI_PROC]
+	b	2f
+1:	ldr	r12, [r12, #PROC_UPPER]
+	cmp	r12, #0
+	beq	\none
+2:	subs	r2, r2, #1
+	bcs	1b
+	ldr	r9, [r12, #4]
+	tst	r9, #FL_PROC_ENVSET
+	beq	\none
+	ldr	r12, [r12, #PROC_ENV]
+	ldr	r2, [r12, #4]
+	ldr	r10, [r12, #ENV_STACK]
+	lsl	r9, r2, #10
+	cmp	r3, r9, lsr #22         @ MRB_ENV_LEN: the low 10 bits of the flags
+	bcs	\none
+	.endm
+
+FUNC jit_s_getupvar             @ returns the value in r0
+	UPVAR 9f
+	ldr	r0, [r10, r3, lsl #2]
+	bx	lr
+9:	mov	r0, #0
+	bx	lr
+
+FUNC jit_s_setupvar             @ r0 = value
+	UPVAR 9f
+	str	r0, [r10, r3, lsl #2]
+	tst	r2, #GC_BLACK_BIT
+	bxeq	lr
+	mov	r10, lr                 @ the collector has already been through the environment
+	mov	r0, r4
+	mov	r1, r12
+	bl	mrb_write_barrier
+	bx	r10
+9:	bx	lr
+
 @ r1 = site {shape, value offset, name, name hash}; returns self's instance variable in r0
 FUNC jit_s_getiv
 	ldr	r0, [r6]

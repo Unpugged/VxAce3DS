@@ -2,6 +2,7 @@
 #ifdef HAVE_MRUBY
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -105,6 +106,8 @@ static void vp_effects(Drawable* d, const Clip* area)
 		graphics_fill(area, rgba(v->flash.color.red, v->flash.color.green, v->flash.color.blue, fa * 255));
 }
 
+static void viewport_describe(Drawable* d, char* out, size_t size);
+
 static mrb_value vp_init(mrb_state* mrb, mrb_value self)
 {
 	const mrb_value* argv;
@@ -132,6 +135,7 @@ static mrb_value vp_init(mrb_state* mrb, mrb_value self)
 	v->d.viewport_area = vp_area;
 	v->d.viewport_effects = vp_effects;
 	v->d.viewport_gray = vp_gray;
+	v->d.describe = viewport_describe;
 	mrb_data_init(self, v, &viewport_type);
 	graphics_add(&v->d);
 	return self;
@@ -356,6 +360,35 @@ static void sprite_draw(Drawable* d, float ox, float oy, const Clip* clip)
 	s->oy = keep_oy;
 }
 
+/* For map zoom: lights, fog and the like are blended over the whole screen. */
+static bool sprite_covers_screen(Drawable* d)
+{
+	const Sprite* s = (const Sprite*)d;
+	if (s->blend_type == 0 || s->angle != 0 || !s->bitmap || s->bitmap->disposed) return false;
+	if (s->repeat) return true;
+	double x = s->x - s->ox * s->zoom_x, y = s->y - s->oy * s->zoom_y;
+	return x <= 0 && y <= 0 && x + s->src_rect->width * s->zoom_x >= graphics_width() && y + s->src_rect->height * s->zoom_y >= graphics_height();
+}
+
+static void sprite_describe(Drawable* d, char* out, size_t size)
+{
+	const Sprite* s = (const Sprite*)d;
+	snprintf(out, size, "at %d,%d o %d,%d size %dx%d zoom %.2f blend %d opacity %d%s", s->x, s->y, s->ox, s->oy, s->src_rect->width, s->src_rect->height,
+	         s->zoom_x, s->blend_type, s->opacity, !s->bitmap ? " empty" : s->visible ? "" : " hidden");
+}
+
+static void viewport_describe(Drawable* d, char* out, size_t size)
+{
+	const Viewport* v = (const Viewport*)d;
+	snprintf(out, size, "rect %d,%d %dx%d o %d,%d%s", v->rect->x, v->rect->y, v->rect->width, v->rect->height, v->ox, v->oy, v->visible ? "" : " hidden");
+}
+
+static mrb_value sp_set_window(mrb_state* mrb, mrb_value self)
+{
+	sprite_get(mrb, self)->d.fixed = mrb_test(mrb_get_arg1(mrb));
+	return mrb_nil_value();
+}
+
 static mrb_value sp_init(mrb_state* mrb, mrb_value self)
 {
 	mrb_value viewport = mrb_nil_value();
@@ -373,6 +406,9 @@ static mrb_value sp_init(mrb_state* mrb, mrb_value self)
 	Sprite* s = mrb_calloc(mrb, 1, sizeof(Sprite));
 	s->d.viewport = rgss_viewport_drawable(mrb, viewport);
 	s->d.draw = sprite_draw;
+	s->d.obj = mrb_obj_ptr(self);
+	s->d.covers_screen = sprite_covers_screen;
+	s->d.describe = sprite_describe;
 	s->src_rect = rgss_rect_get(mrb, src_rect);
 	s->color = rgss_color_get(mrb, color);
 	s->tone = rgss_tone_get(mrb, tone);
@@ -525,6 +561,7 @@ void rgss_init_sprite(mrb_state* mrb)
 	mrb_define_method(mrb, c, "width", sp_width, MRB_ARGS_NONE());
 	mrb_define_method(mrb, c, "height", sp_height, MRB_ARGS_NONE());
 	mrb_define_method(mrb, c, "__repeat=", sp_set_repeat, MRB_ARGS_REQ(1));
+	mrb_define_method(mrb, c, "__window=", sp_set_window, MRB_ARGS_REQ(1));
 	DEF_RW(c, "bitmap", sp_bitmap, sp_set_bitmap);
 	DEF_RW(c, "viewport", sp_viewport, sp_set_viewport);
 	DEF_RW(c, "src_rect", sp_src_rect, sp_set_src_rect);

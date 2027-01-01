@@ -338,6 +338,7 @@ static mrb_value tm_init(mrb_state* mrb, mrb_value self)
 	t->upper.z = 200;
 	t->ground.draw = draw_ground;
 	t->upper.draw = draw_upper;
+	t->ground.is_tilemap = t->upper.is_tilemap = true;
 	mrb_data_init(self, t, &tilemap_type);
 	graphics_add(&t->ground);
 	graphics_add(&t->upper);

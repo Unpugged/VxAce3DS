@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-/* Load-time profiler (see prof.c). Writes sdmc:/rpgcia/vxace3ds/profile.txt and a short summary to
+/* Load-time profiler (see prof.c). Writes profile.txt next to log.txt (see log.h) and a short summary to
  * log.txt; costs nothing measurable while the game runs at speed. */
 
 typedef enum

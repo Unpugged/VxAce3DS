@@ -268,16 +268,35 @@ bool rgss_can_collect(void)
 	return the_mrb && !the_mrb->gc.collecting && !the_mrb->gc.disabled && !the_mrb->gc.iterating;
 }
 
+/* Array#include?, which mruby only has in Enumerable: a block call and a temporary array per element. */
+static mrb_value ary_include(mrb_state* mrb, mrb_value self)
+{
+	mrb_value what = mrb_get_arg1(mrb);
+	int ai = mrb_gc_arena_save(mrb);
+	for (mrb_int i = 0; i < RARRAY_LEN(self); i++)   /* an == of the game's may change the array */
+	{
+		if (mrb_equal(mrb, RARRAY_PTR(self)[i], what)) return mrb_true_value();
+		mrb_gc_arena_restore(mrb, ai);
+	}
+	return mrb_false_value();
+}
+
 static void define_bindings(mrb_state* mrb)
 {
+	mrb_define_method(mrb, mrb->array_class, "include?", ary_include, MRB_ARGS_REQ(1));
+	mrb_define_method(mrb, mrb->array_class, "member?", ary_include, MRB_ARGS_REQ(1));
+
 	rgss_init_types(mrb);
 	rgss_init_bitmap(mrb);
 	rgss_init_sprite(mrb);
 	rgss_init_text(mrb);
 	rgss_init_table(mrb);
 	rgss_init_tilemap(mrb);
+	rgss_init_zoom(mrb);
 	rgss_init_io(mrb);
 	rgss_init_marshal(mrb);
+	rgss_init_crypt(mrb);
+	rgss_init_stock(mrb);
 	rgss_init_json(mrb);
 	rgss_init_keyscript(mrb);
 	rgss_init_audio(mrb);
@@ -406,7 +425,7 @@ void ruby_run(void)
 	mrb_state* mrb = mrb_open();
 	if (!mrb) { log_printf("mruby: out of memory\n"); return; }
 	the_mrb = mrb;
-	jit_init();
+	jit_init(mrb);
 	define_bindings(mrb);
 	mrb_load_irep(mrb, rgss_prelude);
 	if (mrb->exc)
@@ -439,6 +458,7 @@ void ruby_run(void)
 	if (mrb->exc) report_exception(mrb);
 	mrb_load_string(mrb, "while $__vx_at_exit && (b = $__vx_at_exit.pop); b.call; end");   /* Kernel#at_exit */
 	if (mrb->exc) report_exception(mrb);
+	log_closing("Ruby");
 	mrb_close(mrb);
 }
 

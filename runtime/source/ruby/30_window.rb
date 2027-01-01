@@ -80,6 +80,7 @@ class Window
     @__arrows = Array.new(4) { Sprite.new }
     @__pause_sp = Sprite.new
     @__sprites = [@__bg, @__frame, @__cursor, @__content_sp, *@__arrows, @__pause_sp]
+    @__sprites.each { |s| s.__window = true }
     @__shape_key = @__cursor_key = nil
     @@live << self
   end

@@ -10,6 +10,9 @@ void loadscreen_start(void);
 /* Call every frame with the time (ms) the scripts took since the previous frame. */
 void loadscreen_frame(double script_ms);
 
+/* Or call this when the engine knows that loading is over. */
+void loadscreen_done(void);
+
 /* While paused, nothing here draws on the bottom screen and the loading timer stands still. */
 void loadscreen_pause(bool on);
 

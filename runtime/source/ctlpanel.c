@@ -4,7 +4,6 @@
  * changes, so it costs no GPU time and nothing at all while it's closed. All of its memory is
  * allocated when it opens and freed when it closes. */
 #include "ctlpanel.h"
-#include "worker.h"
 
 #include <3ds.h>
 #include <stdarg.h>
@@ -13,12 +12,12 @@
 #include <string.h>
 
 #include "controls.h"
+#include "host.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "padart_bin.h"
-#include "rgss/graphics.h"
+#include "screenshot.h"
 #include "stb_truetype.h"
-#include "vlgothic_bin.h"
 
 #define W 320
 #define H 240
@@ -111,7 +110,7 @@ static int font_up[F_COUNT];
 static bool text_open(void)
 {
 	glyphs = calloc(F_COUNT, sizeof(*glyphs));
-	if (!glyphs || !stbtt_InitFont(&font, vlgothic_bin, stbtt_GetFontOffsetForIndex(vlgothic_bin, 0))) return false;
+	if (!glyphs || !stbtt_InitFont(&font, host_font, stbtt_GetFontOffsetForIndex(host_font, 0))) return false;
 	for (int f = 0; f < F_COUNT; f++)
 	{
 		int x0, y0, x1, y1;
@@ -548,6 +547,12 @@ static const char* const size_text[SCREEN_SIZE_COUNT][2] =
 	{ "Keeps its shape,", "black bars" }, { "A little wider,", "thinner bars" }, { "Fills the screen,", "most stretched" },
 };
 
+/* Map zoom, under the sizes (engines with HOST_ZOOM). */
+static const Rect zoom_bar = { 92, 186, 172, 6 };   /* what the knob's middle moves along */
+static const Rect zoom_area = { 80, 171, 196, 36 };   /* where a touch takes hold of it */
+#define KNOB_W 14
+#define KNOB_H 26
+
 /* The top screen at a fifth of its size, with where the picture goes and a circle from the game's
  * picture, which shows how much it gets stretched. */
 #define MINI_W 80
@@ -600,10 +605,34 @@ static void draw_screen_panel(void)
 	char info[96];
 	if (fw == sw && fh == sh) snprintf(info, sizeof(info), "This game's picture already fills the screen.");
 	else snprintf(info, sizeof(info), "Game picture %dx%d, top screen 400x240", graphics_width(), graphics_height());
-	text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
+	if (HOST_ZOOM)
+	{
+		int zoom = controls_map_zoom(), at = zoom_bar.x + zoom_bar.w * zoom / ZOOM_MAX, mid = zoom_bar.y + zoom_bar.h / 2;
+		text(F_MEDIUM, 8, mid - font_up[F_MEDIUM] / 2, "Map zoom", C_WHITE);
+		box((Rect){ zoom_bar.x - 1, zoom_bar.y - 1, zoom_bar.w + 2, zoom_bar.h + 2 }, C_BLACK, C_LINE);
+		fill(zoom_bar.x, zoom_bar.y, at - zoom_bar.x, zoom_bar.h, C_ACCENT);
+		box((Rect){ at - KNOB_W / 2, mid - KNOB_H / 2, KNOB_W, KNOB_H }, C_KEY_ON, C_LINE_ON);
+		char times[16];
+		if (zoom) snprintf(times, sizeof(times), "%.1fx", host_zoom_factor(zoom));
+		text_mid(F_MEDIUM, (Rect){ 276, mid - 12, 40, 24 }, zoom ? times : "Off", zoom ? C_WHITE : C_TEXT);
+	}
+	else text_mid(F_SMALL, (Rect){ 0, 176, W, 24 }, info, C_DIM);
 
 	fill(0, FOOT_Y, W, H - FOOT_Y, C_BAR);
-	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, "Tap a size: the top screen shows it right away", C_DIM);
+	text_mid(F_SMALL, (Rect){ 0, FOOT_Y, W, H - FOOT_Y }, HOST_ZOOM ? "Drag to make the map bigger; windows stay as they are" : "Tap a size: the top screen shows it right away", C_DIM);
+}
+
+/* The knob follows the stylus; near the left end it snaps to off. True if that changed anything. */
+static bool on_zoom_drag(int x)
+{
+	int zoom = ((x - zoom_bar.x) * ZOOM_MAX + zoom_bar.w / 2) / zoom_bar.w;
+	if (zoom < 4) zoom = 0;
+	int before = controls_map_zoom();
+	controls_set_map_zoom(zoom);
+	if (controls_map_zoom() == before) return false;
+	changed = true;
+	graphics_reshow();
+	return true;
 }
 
 /* Returns false when the panel should close. */
@@ -634,7 +663,7 @@ typedef enum { P_CONTROLS, P_SCREEN } Panel;
 
 static void run_panel(Panel which)
 {
-	worker_wait();   /* aptMainLoop below may hand the GPU to the HOME Menu */
+	host_pause(true);
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const size_t size = W * H * sizeof(u16);
 	/* GPU memory has room to spare; the main heap may not. */
@@ -653,6 +682,7 @@ static void run_panel(Panel which)
 	changed = false;
 
 	bool redraw = true, touching = true;   /* the tap that opened the panel is still down */
+	bool dragging = false;
 	u32 held = ~0u;
 	while (aptMainLoop())
 	{
@@ -675,14 +705,16 @@ static void run_panel(Panel which)
 		for (int b = 0; b < BTN_COUNT; b++)
 			if ((pressed & BIT(b)) && which == P_CONTROLS) { on_button(b); redraw = true; break; }
 
-		touchPosition t;
-		hidTouchRead(&t);
-		bool touch = (hidKeysHeld() & KEY_TOUCH) != 0;
+		int tx = 0, ty = 0;
+		bool touch = controls_touch(&tx, &ty);
 		bool tap = touch && !touching;
 		touching = touch;
+		if (tap && HOST_ZOOM && which == P_SCREEN && inside(zoom_area, tx, ty)) dragging = true;
+		if (!touch) dragging = false;
+		if (dragging) { redraw = on_zoom_drag(tx); continue; }
 		if (!tap) continue;
 		redraw = true;
-		if (!(which == P_SCREEN ? on_screen_tap(t.px, t.py) : on_tap(t.px, t.py))) break;
+		if (!(which == P_SCREEN ? on_screen_tap(tx, ty) : on_tap(tx, ty))) break;
 	}
 	if (changed) controls_save();
 	controls_ignore_held();
@@ -696,20 +728,23 @@ out:
 	linearFree(saved);
 	linearFree(canvas);
 	canvas = NULL;
+	host_pause(false);
 }
 
 /* ---------------------------------------------------------------- corner buttons */
 
-/* Two buttons, one above the other, right of the loading banner's text. */
-static const Rect corner[2] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 } };
-static const char* const corner_name[2] = { "Controls", "Screen" };
+/* Two buttons, one above the other, right of the loading banner's text, and a third right of its
+ * progress bar (loadscreen.c keeps the status line above it and the bar left of it). */
+enum { CORNER_COUNT = 3 };
+static const Rect corner[CORNER_COUNT] = { { 236, 2, 82, 17 }, { 236, 21, 82, 17 }, { 236, 54, 82, 17 } };
+static const char* const corner_name[CORNER_COUNT] = { "Controls", "Screen", "Screenshot" };
 
 /* Straight to the screen, with the console's font: no memory needed. */
 void ctlpanel_draw_button(void)
 {
 	u16* fb = (u16*)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 	const ConsoleFont* f = &consoleGetDefault()->font;
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < CORNER_COUNT; i++)
 	{
 		Rect c = corner[i];
 		for (int y = c.y; y < c.y + c.h; y++)
@@ -730,13 +765,18 @@ void ctlpanel_draw_button(void)
 bool ctlpanel_update(void)
 {
 	static bool was_touching;
-	bool touch = (hidKeysHeld() & KEY_TOUCH) != 0, tap = touch && !was_touching;
+	int x = 0, y = 0;
+	bool touch = controls_touch(&x, &y), tap = touch && !was_touching;
 	was_touching = touch;
 	if (!tap) return false;
-	touchPosition t;
-	hidTouchRead(&t);
-	if (inside(corner[0], t.px, t.py)) run_panel(P_CONTROLS);
-	else if (inside(corner[1], t.px, t.py)) run_panel(P_SCREEN);
+	if (inside(corner[0], x, y)) run_panel(P_CONTROLS);
+	else if (inside(corner[1], x, y)) run_panel(P_SCREEN);
+	else if (inside(corner[2], x, y))
+	{
+		char name[64];
+		graphics_notice(screenshot_take(name, sizeof(name)) ? "Screenshot saved in rpgcia/screenshots"
+		                                                    : "Couldn't save the screenshot (see the log)", 3.0f);
+	}
 	else return false;
 	was_touching = true;
 	return true;

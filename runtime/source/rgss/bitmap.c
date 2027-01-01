@@ -12,9 +12,11 @@
 #include "pagealloc.h"
 #include "worker.h"
 #include "rgss/bitmap.h"
+#include "rgss/blit.h"
 #include "rgss/files.h"
 #include "rgss/graphics.h"
 #include "rgss/png.h"
+#include "rgss/bigpic.h"
 
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -73,18 +75,23 @@ static int live_count;
 static size_t live_bytes;
 static int packed_count;
 static size_t packed_bytes;
+static int big_count;
+static size_t big_bytes;
+static uint32_t big_square[BITMAP_TILE * BITMAP_TILE];   /* where a big picture's square is unpacked to be used */
+_Static_assert(BITMAP_TILE == BIGPIC_TILE, "a big picture's squares are its texture tiles");
 
 /* One line on where memory has gone, for out-of-memory errors. */
 const char* bitmap_mem_report(void)
 {
-	static char buf[384];
+	static char buf[512];
 	struct mallinfo mi = mallinfo();
-	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB; system free %lu KB, heap mapped to %08lx, lowest page %08lx",
+	snprintf(buf, sizeof(buf), "heap used %u KB of %u KB arena, pages %u KB (peak %u KB), linear free %lu KB, %d bitmaps holding %u KB, %d packed in %u KB, %d big in %u KB; system free %lu KB, heap up to %08lx, lowest page %08lx, %lu maps refused (first: %lu KB at %08lx, 0x%08lX)",
 		(unsigned)(mi.uordblks / 1024), (unsigned)(mi.arena / 1024),
 		(unsigned)(pagealloc_mapped() / 1024), (unsigned)(pagealloc_peak() / 1024),
 		(unsigned long)(linearSpaceFree() / 1024), live_count, (unsigned)(live_bytes / 1024),
-		packed_count, (unsigned)(packed_bytes / 1024), (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024),
-		(unsigned long)(OS_HEAP_AREA_BEGIN + heap_mapped()), (unsigned long)pagealloc_lowest());
+		packed_count, (unsigned)(packed_bytes / 1024), big_count, (unsigned)(big_bytes / 1024), (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) / 1024),
+		(unsigned long)heap_top(), (unsigned long)pagealloc_lowest(), (unsigned long)heap_refused.count,
+		(unsigned long)(heap_refused.size / 1024), (unsigned long)heap_refused.start, (unsigned long)heap_refused.rc);
 	return buf;
 }
 
@@ -125,6 +132,7 @@ static void drop_px(Bitmap* b)
 /* Whether a tile lies outside the part of the bitmap that has anything in it. */
 static bool tile_blank(const Bitmap* b, const BitmapTile* t)
 {
+	if (b->big && !bigpic_has(b->big, (int)(t - b->tiles))) return true;
 	return t->x >= b->ink_x1 || t->y >= b->ink_y1 || t->x + t->w <= b->ink_x0 || t->y + t->h <= b->ink_y0;
 }
 
@@ -142,7 +150,7 @@ static bool gpu_current(const Bitmap* b)
 }
 
 static unsigned use_tick;
-static int reload_count;
+static int reload_count, unpack_count;
 
 /* The evictable bitmap whose pixels were needed longest ago, or NULL. Level 0 takes only bitmaps
  * whose textures are all current and that weren't drawn lately (if their textures get evicted,
@@ -166,68 +174,60 @@ static Bitmap* oldest_evictable(int level)
 }
 
 /* ---- packing: bitmaps drawn at runtime have no file to reload from, but most of their pixels are
- * transparent or flat, so their pixels are kept run-length encoded instead. A packed stream is
- * words: a header with the top bit set is a run (low bits: length) followed by the pixel; without
- * it, a count of literal pixels that follow. */
+ * transparent or flat, so their pixels are kept run-length encoded instead. So are those of pictures from a
+ * file that pack well: unpacking is far quicker than reading the file again (LonaRPG puts each character
+ * together from 6-10 sheets of 1.5 MB, which pack about 27 to 1), and a packed
+ * picture can be drawn onto another as it is, passing over the transparent runs (blit.c). */
 
-#define RUN_BIT 0x80000000u
-#define MIN_RUN 3
-
-/* Words the packed form needs; writes it too if out isn't NULL. */
-static size_t pack_px(const uint32_t* px, size_t n, uint32_t* out)
+/* Moves a packed copy to where the allocator would put it now (the smallest gap that holds it, high up); if
+ * only_up, only to a higher address. Small copies live in the heap and stay. Returns whether it moved. */
+static bool move_packed(Bitmap* b, bool only_up)
 {
-	size_t o = 0, i = 0, lit = 0;   /* lit: first pixel of the literals not yet written */
-	while (i < n)
-	{
-		size_t r = i + 1;
-		while (r < n && px[r] == px[i]) r++;
-		if (r - i >= MIN_RUN)
-		{
-			if (i > lit)
-			{
-				if (out) { out[o] = (uint32_t)(i - lit); memcpy(out + o + 1, px + lit, (i - lit) * 4); }
-				o += 1 + (i - lit);
-			}
-			if (out) { out[o] = RUN_BIT | (uint32_t)(r - i); out[o + 1] = px[i]; }
-			o += 2;
-			lit = r;
-		}
-		i = r;
-	}
-	if (n > lit)
-	{
-		if (out) { out[o] = (uint32_t)(n - lit); memcpy(out + o + 1, px + lit, (n - lit) * 4); }
-		o += 1 + (n - lit);
-	}
-	return o;
+	if (b->packed_size < 128 * 1024) return false;
+	uint32_t* p = malloc(b->packed_size);
+	if (!p) return false;
+	if (only_up && (uintptr_t)p < (uintptr_t)b->packed) { free(p); return false; }
+	memcpy(p, b->packed, b->packed_size);
+	free(b->packed);
+	b->packed = p;
+	return true;
 }
 
-static void unpack_px(const uint32_t* in, uint32_t* px, size_t n)
+/* Gathers the packed copies at the top, so the free addresses below join up. Nothing may be holding a pointer
+ * to one, which holds wherever memory is allocated: composite() fetches its own last. */
+static int gather_packed(void)
 {
-	size_t o = 0;
-	while (o < n)
+	int moved = 0;
+	for (int pass = 0, before = -1; pass < 8 && moved != before; pass++)
 	{
-		uint32_t h = *in++;
-		size_t c = h & ~RUN_BIT;
-		if (h & RUN_BIT) { uint32_t v = *in++; for (size_t k = 0; k < c; k++) px[o + k] = v; }
-		else { memcpy(px + o, in, c * 4); in += c; }
-		o += c;
+		before = moved;
+		for (Bitmap* b = all_bitmaps; b; b = b->next)
+			if (b->packed && move_packed(b, true)) moved++;
 	}
+	return moved;
 }
 
-
-/* Packs b's pixels if that saves enough. Returns the bytes freed. */
+/* Packs b's pixels if that saves enough (more is asked of pictures that could be read from their file instead).
+ * Returns the bytes freed. */
 static size_t pack_bitmap(Bitmap* b)
 {
 	size_t n = (size_t)b->width * b->height;
 	size_t words = pack_px((const uint32_t*)b->px, n, NULL);
-	if (words * 4 > n * 4 / 2) return 0;
-	uint32_t* p = malloc(words * 4);
-	if (!p) return 0;
-	pack_px((const uint32_t*)b->px, n, p);
-	b->packed = p;
+	if (words * 4 > n * 4 / (b->src ? 5 : 2)) { b->no_pack = true; return 0; }
+	/* In its own buffer: this runs when there's no memory to be had. Then that shrinks; if the rest won't move to a
+	 * smaller block, the pages after the first 128 KB still go (pagealloc.c shrinks big blocks where they are).
+	 * That makes room to move the copy into a gap of its size: left where it is, it would split the free addresses,
+	 * and dozens of those leave no room for a big picture. */
+	uint32_t* p = (uint32_t*)b->px;
+	b->px = NULL;
+	live_count--;
+	live_bytes -= n * 4;
+	pack_px_in_place(p, n);
+	uint32_t* q = realloc(p, words * 4);
+	if (!q && words * 4 < 128 * 1024 && n * 4 > 128 * 1024) q = realloc(p, 128 * 1024);
+	b->packed = q ? q : p;
 	b->packed_size = words * 4;
-	drop_px(b);
+	move_packed(b, false);
 	packed_count++;
 	packed_bytes += words * 4;
 	return n * 4 - words * 4;
@@ -243,6 +243,44 @@ static void unpack_done(Bitmap* b)
 }
 
 static void* px_alloc(mrb_state* mrb, size_t bytes, bool zero);
+
+static void drop_big(Bitmap* b)
+{
+	if (!b->big) return;
+	big_count--;
+	big_bytes -= bigpic_bytes(b->big);
+	bigpic_free(b->big);
+	b->big = NULL;
+}
+
+/* Gives up the pixels of a bitmap that has a file, keeping a packed copy if it's small. Returns the bytes freed. */
+static size_t evict_px(Bitmap* b)
+{
+	size_t bytes = (size_t)b->width * b->height * 4;
+	if (!b->packed && !b->no_pack && !b->big && bytes >= 64 * 1024)
+	{
+		size_t freed = pack_bitmap(b);
+		if (freed) return freed;
+	}
+	drop_px(b);
+	return bytes;
+}
+
+/* Deletes packed copies of pictures that have a file, the ones used longest ago first. */
+static size_t drop_packed(size_t need)
+{
+	size_t freed = 0;
+	while (!need || freed < need)
+	{
+		Bitmap* best = NULL;
+		for (Bitmap* b = all_bitmaps; b; b = b->next)
+			if (b->packed && b->src && b->last_use + 2 <= use_tick && (!best || b->last_use < best->last_use)) best = b;
+		if (!best) break;
+		freed += best->packed_size;
+		unpack_done(best);
+	}
+	return freed;
+}
 
 /* The packable bitmap used longest ago, or NULL. The two most recently used are left alone: an
  * operation may be holding their pixels while it allocates (blt's destination while it loads the
@@ -268,24 +306,23 @@ bool bitmap_reclaim(size_t need)
 	for (int pass = 0; pass < 2; pass++)
 		for (Bitmap* b; (b = oldest_evictable(pass)); )
 		{
-			freed += (size_t)b->width * b->height * 4;
-			drop_px(b);
+			freed += evict_px(b);
 			n++;
 			if (need && freed >= need + need / 2) goto done;
 		}
 	for (Bitmap* b; (b = oldest_packable()); )
 	{
 		size_t f = pack_bitmap(b);
-		if (!f) { b->no_pack = true; continue; }
+		if (!f) continue;   /* it's marked no_pack now */
 		freed += f;
 		packed++;
 		if (need && freed >= need + need / 2) goto done;
 	}
+	if ((freed += drop_packed(need ? need + need / 2 - freed : 0)) && need && freed >= need + need / 2) goto done;
 	/* Last resort: on-screen bitmaps too (they'll be reloaded when next drawn). */
 	for (Bitmap* b; (b = oldest_evictable(2)); )
 	{
-		freed += (size_t)b->width * b->height * 4;
-		drop_px(b);
+		freed += evict_px(b);
 		n++;
 		if (need && freed >= need + need / 2) goto done;
 	}
@@ -293,9 +330,22 @@ done:
 	if (n || packed)
 	{
 		evicted_count += n;
-		log_printf("Evicted %d bitmaps' pixels, packed %d (%u KB): %s\n", n, packed, (unsigned)(freed / 1024), bitmap_mem_report());
+		static int told;
+		if (told++ < 300 || told % 100 == 0)
+			log_printf("Evicted %d bitmaps' pixels, packed %d (%u KB; so far %d evicted, %d unpacked again, %d read again): %s\n", n, packed,
+				(unsigned)(freed / 1024), evicted_count, unpack_count, reload_count, bitmap_mem_report());
 	}
-	return n + packed > 0;
+	/* Enough memory may still be in pieces too small for `need`. */
+	int moved = 0;
+	if (!need || !pagealloc_free_run(OS_HEAP_AREA_BEGIN, need + 4096))
+	{
+		moved = gather_packed();
+		static int said;
+		if (moved && said++ < 50)
+			log_printf("Gathered packed pictures (%d moves); room for %u KB in one piece: %s\n", moved, (unsigned)(need / 1024),
+				need && pagealloc_free_run(OS_HEAP_AREA_BEGIN, need + 4096) ? "yes" : need ? "no" : "not asked");
+	}
+	return freed > 0 || moved > 0;
 }
 
 /* Whether a failed stbi_load may have run out of memory. Some of stb's allocation failures (inside
@@ -309,14 +359,29 @@ static bool image_maybe_oom(void)
 /* Clears stb's failure reason so a later failure isn't blamed on an old one. */
 static void image_clear_reason(void) { stbi__g_failure_reason = NULL; }
 
-/* Big PNGs through png.c, which needs half the memory; the rest through stb_image. */
+/* Whether stb_image has room to decode a w x h picture: it holds the unpacked rows and the result at once. */
+static bool room_to_decode(int w, int h)
+{
+	size_t bytes = (size_t)w * h * 4;
+	void *p = malloc(bytes), *q = p ? malloc(bytes + bytes / 4) : NULL;
+	free(q);
+	free(p);
+	return q != NULL;
+}
+
+/* PNGs that are big, or when memory is short, through png.c, which needs half the memory and, having reserved it
+ * first, doesn't fail half way; the rest through stb_image, which is faster. */
 static uint8_t* decode_image(const char* path, int* w, int* h)
 {
 	int n, oom;
 	image_clear_reason();
-	uint8_t* px = png_load(path, w, h, &oom, 1000000);
-	if (px) return px;
-	if (oom) { stbi__g_failure_reason = "outofmem"; return NULL; }
+	if (!png_size(path, w, h)) *w = *h = 0;
+	if (*w && ((long long)*w * *h >= 1000000 || !room_to_decode(*w, *h)))
+	{
+		uint8_t* px = png_load(path, w, h, &oom);
+		if (px) return px;
+		if (oom) { stbi__g_failure_reason = "outofmem"; return NULL; }
+	}
 	return stbi_load(path, w, h, &n, 4);
 }
 
@@ -326,7 +391,9 @@ static uint8_t* load_image(const char* path, int* w, int* h)
 	uint8_t* px = decode_image(path, w, h);
 	if (!px && image_maybe_oom())
 	{
-		bitmap_reclaim(4u << 20);
+		/* bitmap_reclaim frees half as much again. A JPEG or BMP's size isn't known. */
+		int pw, ph;
+		bitmap_reclaim(png_size(path, &pw, &ph) ? (size_t)pw * ph * 4 + 256 * 1024 : 4u << 20);
 		px = decode_image(path, w, h);
 		if (!px && image_maybe_oom() && bitmap_reclaim(0))
 			px = decode_image(path, w, h);
@@ -349,13 +416,28 @@ static bool restore_px(Bitmap* b)
 {
 	b->last_use = ++use_tick;
 	if (b->px) return true;
+	if (b->big)   /* rare: what draws from a big picture takes single squares */
+	{
+		size_t bytes = (size_t)b->width * b->height * 4;
+		uint8_t* px = px_alloc(NULL, bytes, false);
+		if (!px) return false;
+		for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
+			bigpic_unpack(b->big, i, px + ((size_t)b->tiles[i].y * b->width + b->tiles[i].x) * 4, b->width);
+		unpack_count++;
+		b->px = px;
+		live_count++;
+		live_bytes += bytes;
+		return true;
+	}
 	if (b->packed)
 	{
 		size_t bytes = (size_t)b->width * b->height * 4;
 		uint8_t* px = px_alloc(NULL, bytes, false);
 		if (!px) return false;
 		unpack_px(b->packed, (uint32_t*)px, (size_t)b->width * b->height);
-		unpack_done(b);
+		/* A picture from a file doesn't change, so its packed copy stays good for the next time. */
+		if (!b->src) unpack_done(b);
+		unpack_count++;
 		b->px = px;
 		live_count++;
 		live_bytes += bytes;
@@ -385,6 +467,8 @@ uint8_t* bitmap_pixels_w(mrb_state* mrb, Bitmap* b)
 	uint8_t* px = bitmap_pixels(mrb, b);
 	free(b->src);
 	b->src = NULL;
+	if (b->packed) unpack_done(b);
+	drop_big(b);
 	b->no_pack = false;
 	return px;
 }
@@ -418,6 +502,7 @@ static void release(Bitmap* b)
 {
 	drop_px(b);
 	if (b->packed) unpack_done(b);
+	drop_big(b);
 	free(b->src);
 	b->src = NULL;
 	list_remove(b);
@@ -455,6 +540,35 @@ static void setup_tiles(Bitmap* b)
 			t->dx1 = (short)t->w;
 			t->dy1 = (short)t->h;
 		}
+}
+
+/* Pictures of this many pixels (6 MB unpacked) and more are kept as compressed squares. */
+#define BIG_PIXELS 1500000
+
+static void* big_alloc(size_t bytes) { return px_alloc(NULL, bytes, false); }
+
+/* A bitmap of a big PNG, or NULL if it isn't one or can't be read this way (*oom: for lack of memory). */
+static Bitmap* bitmap_create_big(const char* path, int* oom)
+{
+	int w, h;
+	*oom = 0;
+	if (!png_size(path, &w, &h) || (long long)w * h < BIG_PIXELS) return NULL;
+	u64 t = osGetTime();
+	struct BigPic* big = bigpic_load(path, &w, &h, oom, big_alloc);
+	if (!big) return NULL;
+	Bitmap* b = calloc(1, sizeof(Bitmap));
+	if (!b) { bigpic_free(big); *oom = 1; return NULL; }
+	b->width = b->ink_x1 = w;
+	b->height = b->ink_y1 = h;
+	b->big = big;
+	big_count++;
+	big_bytes += bigpic_bytes(big);
+	setup_tiles(b);
+	list_add(b);
+	b->last_use = ++use_tick;
+	log_printf("Big picture %s: %dx%d, %u KB instead of %u, %u ms\n", path, w, h, (unsigned)(bigpic_bytes(big) / 1024),
+		(unsigned)((size_t)w * h / 256), (unsigned)(osGetTime() - t));
+	return b;
 }
 
 /* Takes ownership of px (malloc'd RGBA). */
@@ -555,7 +669,7 @@ static bool gpu_evict(size_t need)
 		for (Bitmap* b = all_bitmaps; b; b = b->next)
 		{
 			if (!b->tiles) continue;
-			long penalty = b->px ? 0 : 30;
+			long penalty = b->px || b->packed || b->big ? 0 : 30;
 			for (int i = 0; i < b->tiles_x * b->tiles_y; i++)
 			{
 				BitmapTile* t = &b->tiles[i];
@@ -580,12 +694,12 @@ static bool gpu_evict(size_t need)
  * opaque (and has no padding, which must stay transparent), RGBA5551 when every pixel is fully
  * opaque or fully transparent, RGBA8 otherwise. Colours lose their low bits in the 16-bit
  * formats, which the 3DS screens' own depth hides. */
-static GPU_TEXCOLOR tile_format(const Bitmap* b, const BitmapTile* t, int x0, int y0, int x1, int y1)
+static GPU_TEXCOLOR tile_format(const uint8_t* px, int stride, const BitmapTile* t, int x0, int y0, int x1, int y1)
 {
 	bool opaque = true;
 	for (int y = y0; y < y1; y++)
 	{
-		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4 + 3;
+		const uint8_t* row = px + (size_t)y * stride * 4 + 3;
 		for (int x = x0; x < x1; x++)
 		{
 			uint8_t a = row[x * 4];
@@ -603,7 +717,8 @@ static size_t tex_bytes(int w, int h, GPU_TEXCOLOR fmt)
 	return (size_t)pow2(w) * pow2(h) * (fmt == GPU_RGBA8 ? 4 : 2);
 }
 
-typedef struct { const Bitmap* b; BitmapTile* t; GPU_TEXCOLOR fmt; int x0, x1, top; } SwizzleJob;
+/* px: the tile's first pixel; its rows are stride pixels apart. */
+typedef struct { const uint8_t* px; int stride; BitmapTile* t; GPU_TEXCOLOR fmt; int x0, x1, top; } SwizzleJob;
 
 /* Converts rows [top + y0, top + y1) of a tile's columns [x0, x1) into its texture. The GPU reads 8x8
  * tiles with pixels in Morton (Z) order; top, y0 and x0 are multiples of 8, so each call has its own span
@@ -613,7 +728,6 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 	const SwizzleJob* j = ctx;
 	y0 += j->top;
 	y1 += j->top;
-	const Bitmap* b = j->b;
 	const BitmapTile* t = j->t;
 	const GPU_TEXCOLOR fmt = j->fmt;
 	const u32 tw = t->tex.width;
@@ -621,7 +735,7 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 	u16* dst16 = t->tex.data;
 	for (int y = y0; y < y1; y++)
 	{
-		const uint8_t* row = b->px + ((size_t)(t->y + y) * b->width + t->x) * 4;
+		const uint8_t* row = j->px + (size_t)y * j->stride * 4;
 		const u32 base = ((y >> 3) * (tw >> 3)) << 6;
 		const u32 ybits = ((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3);
 		for (int x = j->x0; x < j->x1; x++)
@@ -653,22 +767,28 @@ static void swizzle_rows(void* ctx, int y0, int y1)
 
 static void upload_tile(Bitmap* b, BitmapTile* t)
 {
-	if (!restore_px(b))
+	const bool from_square = b->big && !b->px;
+	if (from_square) bigpic_unpack(b->big, (int)(t - b->tiles), (uint8_t*)big_square, BITMAP_TILE);
+	else if (!restore_px(b))
 	{
+		static int said;
+		if (said++ < 20) log_printf("Couldn't bring back a %dx%d picture (%s, %s): %s\n", b->width, b->height, b->src ? b->src : "drawn by the game", b->packed ? "packed" : "not packed", bitmap_mem_report());
 		rgss_warn_once("couldn't reload an evicted image (shown magenta)");
 		t->failed_at = draw_frame;
 		return;
 	}
+	const uint8_t* px = from_square ? (const uint8_t*)big_square : b->px + ((size_t)t->y * b->width + t->x) * 4;
+	const int stride = from_square ? BITMAP_TILE : b->width;
 	/* Only what changed, as long as the texture's format can still hold it. */
 	int x0 = t->dx0 & ~7, y0 = t->dy0 & ~7, x1 = t->dx1, y1 = t->dy1;
-	GPU_TEXCOLOR fmt = t->created && t->tex.fmt == GPU_RGBA8 ? GPU_RGBA8 : tile_format(b, t, x0, y0, x1, y1);
+	GPU_TEXCOLOR fmt = t->created && t->tex.fmt == GPU_RGBA8 ? GPU_RGBA8 : tile_format(px, stride, t, x0, y0, x1, y1);
 	if (t->created && t->tex.fmt == GPU_RGBA5551 && fmt == GPU_RGB565) fmt = GPU_RGBA5551;
 	if (!t->created || t->tex.fmt != fmt || (x0 == 0 && y0 == 0 && x1 == t->w && y1 == t->h))
 	{
 		x0 = y0 = 0;
 		x1 = t->w;
 		y1 = t->h;
-		fmt = tile_format(b, t, x0, y0, x1, y1);
+		fmt = tile_format(px, stride, t, x0, y0, x1, y1);
 	}
 	if (t->created && t->tex.fmt != fmt)
 	{
@@ -692,7 +812,7 @@ static void upload_tile(Bitmap* b, BitmapTile* t)
 		t->created = true;
 	}
 
-	SwizzleJob job = { b, t, fmt, x0, x1, y0 };
+	SwizzleJob job = { px, stride, t, fmt, x0, x1, y0 };
 	worker_rows(swizzle_rows, &job, y1 - y0, x1 - x0);
 	t->dirty = false;
 	t->failed_at = 0;
@@ -794,50 +914,28 @@ void bitmap_get_rect_args(mrb_state* mrb, int* x, int* y, int* w, int* h, const 
 	else mrb_raise(mrb, E_ARGUMENT_ERROR, "expected a Rect or x, y, width, height");
 }
 
-typedef struct
-{
-	uint8_t* dpx; const uint8_t* spx;
-	int dst_w, src_w, src_h, x0, x1, y0;
-	int dx, dy, dw, dh, sx, sy, sw, sh, opacity;
-} CompositeJob;
-
-/* Rows [r0, r1) counted from the job's first clipped row. Touches only the two pixel buffers. */
-static void composite_rows(void* ctx, int r0, int r1)
-{
-	const CompositeJob* j = ctx;
-	for (int y = j->y0 + r0; y < j->y0 + r1; y++)
-	{
-		int srcy = j->sy + (int)((long long)(y - j->dy) * j->sh / j->dh);
-		if (srcy < 0 || srcy >= j->src_h) continue;
-		uint8_t* d = j->dpx + ((size_t)y * j->dst_w + j->x0) * 4;
-		for (int x = j->x0; x < j->x1; x++, d += 4)
-		{
-			int srcx = j->sx + (int)((long long)(x - j->dx) * j->sw / j->dw);
-			if (srcx < 0 || srcx >= j->src_w) continue;
-			const uint8_t* s = j->spx + ((size_t)srcy * j->src_w + srcx) * 4;
-			int sa = s[3] * j->opacity / 255;
-			if (sa == 0) continue;
-			if (sa == 255) { memcpy(d, s, 3); d[3] = 255; continue; }
-			int da = d[3] * (255 - sa) / 255;
-			int oa = sa + da;
-			d[0] = (uint8_t)((s[0] * sa + d[0] * da) / oa);
-			d[1] = (uint8_t)((s[1] * sa + d[1] * da) / oa);
-			d[2] = (uint8_t)((s[2] * sa + d[2] * da) / oa);
-			d[3] = (uint8_t)oa;
-		}
-	}
-}
-
 typedef struct { uint8_t* px; int stride, x, y, w; uint8_t rgba[4]; } FillJob;
+
+/* Pixels are 4-byte aligned RGBA, so a fill stores whole words: one run when the rows are full width. */
+static void fill_words(uint32_t* d, size_t n, uint32_t v)
+{
+	if (v == 0) { memset(d, 0, n * 4); return; }
+	for (; n >= 8; n -= 8, d += 8) { d[0] = v; d[1] = v; d[2] = v; d[3] = v; d[4] = v; d[5] = v; d[6] = v; d[7] = v; }
+	while (n--) *d++ = v;
+}
 
 static void fill_rows(void* ctx, int r0, int r1)
 {
 	const FillJob* j = ctx;
-	for (int yy = j->y + r0; yy < j->y + r1; yy++)
+	uint32_t v;
+	memcpy(&v, j->rgba, 4);
+	if (j->x == 0 && j->w == j->stride)
 	{
-		uint8_t* d = j->px + ((size_t)yy * j->stride + j->x) * 4;
-		for (int xx = 0; xx < j->w; xx++, d += 4) memcpy(d, j->rgba, 4);
+		fill_words((uint32_t*)(j->px + (size_t)(j->y + r0) * j->stride * 4), (size_t)(r1 - r0) * j->w, v);
+		return;
 	}
+	for (int yy = j->y + r0; yy < j->y + r1; yy++)
+		fill_words((uint32_t*)(j->px + ((size_t)yy * j->stride + j->x) * 4), (size_t)j->w, v);
 }
 
 /* Source-over composite of src (sx, sy, sw, sh) scaled into dst (dx, dy, dw, dh). */
@@ -853,13 +951,43 @@ static void composite(mrb_state* mrb, Bitmap* dst, int dx, int dy, int dw, int d
 	if (x0 >= x1 || y0 >= y1) return;
 	/* Destination first: writing pins it, so loading the source can't evict it. */
 	uint8_t* dpx = bitmap_pixels_w(mrb, dst);
-	const uint8_t* spx = bitmap_pixels(mrb, src);
-
-	CompositeJob job = { dpx, spx, dst->width, src->width, src->height, x0, x1, y0,
+	CompositeJob job = { dpx, NULL, NULL, dst->width, src->width, src->height, x0, x1, y0,
 	                     dx, dy, dw, dh, sx, sy, sw, sh, opacity };
+	/* Straight from the packed copy, if there is one. Every call reads it from the start, so small pieces (an
+	 * icon from a sheet) are drawn from the pixels instead. */
+	if (src->packed && src != dst && sw == dw && sh == dh && (long long)(x1 - x0) * (y1 - y0) * 4 >= (long long)src->width * src->height)
+	{
+		src->last_use = ++use_tick;
+		job.packed = src->packed;
+		worker_rows(blit_packed_rows, &job, y1 - y0, x1 - x0);
+		bitmap_mark_dirty(dst, x0, y0, x1 - x0, y1 - y0);
+		return;
+	}
+	/* From a big picture, square by square. */
+	if (src->big && !src->px && sw == dw && sh == dh)
+	{
+		src->last_use = ++use_tick;
+		for (int i = 0; i < src->tiles_x * src->tiles_y; i++)
+		{
+			const BitmapTile* t = &src->tiles[i];
+			int px0 = sx > t->x ? sx : t->x, px1 = sx + sw < t->x + t->w ? sx + sw : t->x + t->w;
+			int py0 = sy > t->y ? sy : t->y, py1 = sy + sh < t->y + t->h ? sy + sh : t->y + t->h;
+			if (px0 >= px1 || py0 >= py1 || !bigpic_has(src->big, i)) continue;
+			int ox = dx + px0 - sx, oy = dy + py0 - sy, w = px1 - px0, h = py1 - py0;
+			int cx0 = ox > x0 ? ox : x0, cx1 = ox + w < x1 ? ox + w : x1, cy0 = oy > y0 ? oy : y0, cy1 = oy + h < y1 ? oy + h : y1;
+			if (cx0 >= cx1 || cy0 >= cy1) continue;
+			bigpic_unpack(src->big, i, (uint8_t*)big_square, BITMAP_TILE);
+			CompositeJob part = { dpx, (const uint8_t*)big_square, NULL, dst->width, BITMAP_TILE, BITMAP_TILE, cx0, cx1, cy0,
+			                      ox, oy, w, h, px0 - t->x, py0 - t->y, w, h, opacity };
+			worker_rows(blit_rows, &part, cy1 - cy0, cx1 - cx0);
+		}
+		bitmap_mark_dirty(dst, x0, y0, x1 - x0, y1 - y0);
+		return;
+	}
+	job.spx = bitmap_pixels(mrb, src);
 	/* Blitting a bitmap onto itself could read rows the other core has already written. */
-	if (src == dst) composite_rows(&job, 0, y1 - y0);
-	else worker_rows(composite_rows, &job, y1 - y0, x1 - x0);
+	if (src == dst) blit_rows(&job, 0, y1 - y0);
+	else worker_rows(blit_rows, &job, y1 - y0, x1 - x0);
 	bitmap_mark_dirty(dst, x0, y0, x1 - x0, y1 - y0);
 }
 
@@ -891,18 +1019,25 @@ static mrb_value bm_init(mrb_state* mrb, mrb_value self)
 		char path[512];
 		if (!rgss_find_file(name, rgss_image_exts, path, sizeof(path)))
 			mrb_raisef(mrb, E_RUNTIME_ERROR, "Unable to find file %s", name);
-		int w, h;
-		uint8_t* px = load_image(path, &w, &h);
-		if (!px && image_maybe_oom())
+		int w, h, big_oom;
+		b = bitmap_create_big(path, &big_oom);
+		if (!b && big_oom)
+		{
+			log_printf("Out of memory for the big picture %s (%s); collecting garbage\n", name, bitmap_mem_report());
+			mrb_full_gc(mrb);
+			b = bitmap_create_big(path, &big_oom);
+		}
+		uint8_t* px = b ? NULL : load_image(path, &w, &h);
+		if (!b && !px && image_maybe_oom())
 		{
 			log_printf("Out of memory loading %s (%s); collecting garbage\n", name, bitmap_mem_report());
 			mrb_full_gc(mrb);
 			log_printf("After GC: %s\n", bitmap_mem_report());
 			px = load_image(path, &w, &h);
 		}
-		if (!px) mrb_raisef(mrb, E_RUNTIME_ERROR, "Couldn't read image %s (%s; %s)", path, stbi_failure_reason(), bitmap_mem_report());
+		if (!b && !px) mrb_raisef(mrb, E_RUNTIME_ERROR, "Couldn't read image %s (%s; %s)", path, stbi_failure_reason(), bitmap_mem_report());
 		char* src = strdup(path);
-		b = bitmap_create(mrb, w, h, px);
+		if (!b) b = bitmap_create(mrb, w, h, px);
 		b->src = src;
 	}
 	else if (argc == 2)
@@ -1063,7 +1198,13 @@ static mrb_value bm_get_pixel(mrb_state* mrb, mrb_value self)
 	mrb_get_args(mrb, "ii", &x, &y);
 	Bitmap* b = bitmap_get(mrb, self);
 	if (x < 0 || y < 0 || x >= b->width || y >= b->height) return rgss_color_new(mrb, 0, 0, 0, 0);
-	const uint8_t* p = bitmap_pixels(mrb, b) + ((size_t)y * b->width + x) * 4;
+	const uint8_t* p;
+	if (b->big && !b->px)
+	{
+		bigpic_unpack(b->big, y / BITMAP_TILE * b->tiles_x + x / BITMAP_TILE, (uint8_t*)big_square, BITMAP_TILE);
+		p = (const uint8_t*)&big_square[y % BITMAP_TILE * BITMAP_TILE + x % BITMAP_TILE];
+	}
+	else p = bitmap_pixels(mrb, b) + ((size_t)y * b->width + x) * 4;
 	uint8_t r = p[0], g = p[1], bl = p[2], a = p[3];
 	return rgss_color_new(mrb, r, g, bl, a);
 }

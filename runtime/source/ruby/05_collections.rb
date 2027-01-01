@@ -4,6 +4,17 @@
 # `ary = self` because `self[i]` is always a full method call, while `ary[i]` is one instruction.
 # Results are the same. An Array subclass with an `each` of its own still gets that `each`.
 class Array
+  def each(&block)
+    return to_enum(:each) unless block
+    ary = self
+    i = 0
+    while i < ary.size
+      yield ary[i]
+      i += 1
+    end
+    self
+  end
+
   def collect(&block)
     return to_enum(:collect) unless block
     res = []

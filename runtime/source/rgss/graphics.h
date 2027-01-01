@@ -30,6 +30,8 @@ void graphics_resize_screen(int width, int height);
 void graphics_screen_rect(int size, int* x, int* y, int* w, int* h);
 /* Presents the last frame again, e.g. after the screen size changed while the game is paused. */
 void graphics_reshow(void);
+/* Waits until the frame being drawn is finished and on the screen; nothing is drawn meanwhile. */
+void graphics_wait_idle(void);
 int graphics_brightness(void);
 void graphics_set_brightness(int value);
 
@@ -57,6 +59,17 @@ struct Drawable
 	void (*viewport_effects)(Drawable* self, const Clip* area);
 	/* How grey the viewport's tone makes everything drawn so far, 0..1. */
 	float (*viewport_gray)(Drawable* self);
+
+	/* For map zoom (zoom.c) */
+	struct RObject* obj;         /* the Ruby object, or NULL */
+	bool is_tilemap;
+	bool fixed;                  /* part of a Window: never on the map */
+	bool on_map;                 /* drawn zoomed, set every frame */
+	bool follows_map;
+	u8 looks;                    /* times zoom.c has asked Ruby about it */
+	unsigned seen;
+	bool (*covers_screen)(Drawable* self);   /* a blended picture over the whole screen */
+	void (*describe)(Drawable* self, char* out, size_t size);
 };
 
 void graphics_add(Drawable* d);

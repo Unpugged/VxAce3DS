@@ -10,7 +10,7 @@
  *    kind, and any single call of SLOW_CALL_MS or more is listed with its path.
  *
  * A "load period" is a run of slow frames. Once the game runs QUIET_FRAMES fast frames in a row,
- * the period's report goes to sdmc:/rpgcia/vxace3ds/profile.txt (hottest lines, C time per kind)
+ * the period's report goes to profile.txt, next to log.txt (hottest lines, C time per kind)
  * and a two-line summary to log.txt. */
 
 #include <3ds.h>
@@ -31,7 +31,6 @@ extern volatile int mrb_vxace_prof_pending;
 extern void (*mrb_vxace_prof_cb)(mrb_state* mrb);
 #endif
 
-#define PROF_PATH     "sdmc:/rpgcia/vxace3ds/profile.txt"
 #define TICK_MS       (SYSCLOCK_ARM11 / 1000.0)
 #define SAMPLE_MS     250
 #define SLOW_MS       200     /* a frame this long counts toward a load period */
@@ -232,8 +231,10 @@ static void report(void)
 void prof_init(void)
 {
 	t_start = t_last_frame = svcGetSystemTick();
-	out = fopen(PROF_PATH, "w");
-	if (!out) { log_printf("Warning: can't write %s (no profile)\n", PROF_PATH); return; }
+	char path[256];
+	log_path(path, sizeof(path), "profile.txt");
+	out = fopen(path, "w");
+	if (!out) { log_printf("Warning: can't write %s (no profile)\n", path); return; }
 	static char buf[16 * 1024];
 	setvbuf(out, buf, _IOFBF, sizeof(buf));
 	fprintf(out, "VxAce3DS load profile. Samples every %d ms while a frame takes over %d ms (%d ms after loading);\n"

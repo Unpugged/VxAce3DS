@@ -2,7 +2,8 @@
 #include <stdbool.h>
 
 /* The controls and screen-size panels: two buttons in the corner of the bottom screen open them, and
- * one then fills the bottom screen until its X is tapped. The game is paused meanwhile. */
+ * one then fills the bottom screen until its X is tapped. The game is paused meanwhile. A third button
+ * saves a screenshot of the top screen (screenshot.h). */
 
 /* Draw the corner buttons (over the log console's banner). */
 void ctlpanel_draw_button(void);

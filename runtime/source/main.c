@@ -1,8 +1,10 @@
 #include <3ds.h>
 #include <stdio.h>
 
+#include "bootpug.h"
 #include "controls.h"
 #include "heap.h"
+#include "heapcheck.h"
 #include "loadscreen.h"
 #include "log.h"
 #include "prof.h"
@@ -22,6 +24,7 @@
  * 12 MB: in the 64 MB memory mode the extra 8 MB starved the main heap (NoMemoryError in fix10),
  * and only ~6 MB of linear was in use. heap.c halves it if even this can't be had. */
 u32 __ctru_linear_heap_size = 12 * 1024 * 1024;   /* 64 MB mode; heap.c raises it with 124 MB */
+const u32 heap_big_linear = 32 * 1024 * 1024;
 
 /* The malloc heap is mapped on demand (heap.c); this is only its initial value. */
 u32 __ctru_heap_size = 0;
@@ -65,21 +68,6 @@ static void wait_for_button(void)
 	}
 }
 
-/* Fill the top screen with one colour (both buffers) and show it. Used only at start-up, before
- * graphics_init, so a console that never reaches the game still shows how far it got. */
-static void boot_colour(u8 r, u8 g, u8 b)
-{
-	for (int pass = 0; pass < 2; pass++)
-	{
-		u16 w, h;
-		u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
-		for (u32 i = 0; i < (u32)w * h; i++) { fb[i * 3] = b; fb[i * 3 + 1] = g; fb[i * 3 + 2] = r; }
-		gfxFlushBuffers();
-		gfxSwapBuffers();
-		gspWaitForVBlank();
-	}
-}
-
 /* Print a start-up step and put it on screen right away: the bottom console only shows once
  * buffers are swapped, and a stall before the first game frame would otherwise hide it. */
 static void boot_step(const char* what)
@@ -94,20 +82,20 @@ int main(int argc, char** argv)
 {
 	osSetSpeedupEnable(true);   /* 804 MHz + L2 cache on New 3DS */
 	gfxInitDefault();
-	boot_colour(0x20, 0x20, 0x60);   /* dark blue top screen: main() is running */
+	bootpug_draw();   /* main() is running */
 	consoleInit(GFX_BOTTOM, NULL);
 	boot_step("VxAce3DS starting...");
-	bool logging = log_init();
 
-	/* RomFS first, so line 1 can say which CIA this is (RpgPug writes Build= into rpgcia.ini). */
+	/* RomFS first: the build label (RpgPug writes Build= into rpgcia.ini) names the log's folder and is on line 1. */
 	Result rc = romfsInit();
-	char build[128] = "(no label)", packaged[32] = "?", elf_md5[40] = "?";
+	char build[128] = "", packaged[32] = "?", elf_md5[40] = "?";
 	manifest_get("Build", build, sizeof(build));
 	manifest_get("Packaged", packaged, sizeof(packaged));
 	manifest_get("RuntimeMd5", elf_md5, sizeof(elf_md5));
-	log_printf("BUILD: %s | packaged %s | runtime git " RUNTIME_GIT ", md5 %.8s\n", build, packaged, elf_md5);
+	bool logging = log_init(build);
+	log_printf("BUILD: %s | packaged %s | runtime git " RUNTIME_GIT ", md5 %.8s\n", build[0] ? build : "(no label)", packaged, elf_md5);
 	log_printf("VxAce3DS runtime (built " __DATE__ " " __TIME__ ")\n");
-	if (!logging) boot_step("Warning: can't write sdmc:/rpgcia/vxace3ds/log.txt");
+	if (!logging) boot_step("Warning: can't write the log in sdmc:/rpgcia/logs");
 	if (__ctru_linear_heap_size < heap_linear_wanted)
 		log_printf("Warning: only %lu KB of linear memory (wanted %lu KB)\n",
 			__ctru_linear_heap_size / 1024, heap_linear_wanted / 1024);
@@ -133,6 +121,8 @@ int main(int argc, char** argv)
 		(unsigned long)(osGetMemRegionSize(MEMREGION_BASE) / 1024));
 	if (is_new && osGetMemRegionSize(MEMREGION_APPLICATION) < 100u * 1024 * 1024)
 		log_printf("Warning: New 3DS but only the original 64 MB memory mode; big games may run out\n");
+
+	heapcheck_init();
 
 	boot_step("Opening game data...");
 	if (R_FAILED(rc)) log_printf("No RomFS (0x%08lX): running without game data.\n", rc);
@@ -168,18 +158,25 @@ int main(int argc, char** argv)
 		loadscreen_start();
 		prof_init();
 		ruby_run();
+		log_closing("profiler");
 		prof_exit();
+		log_closing("loading screen");
 		loadscreen_stop();
+		log_closing("helper threads");
 		worker_exit();
+		log_closing("sound");
 		audio_shutdown();
-		if (aptMainLoop()) wait_for_button();
+		if (aptMainLoop() && !HEAPCHECK_PRACTICE) wait_for_button();
 #else
 		test_shell();
 #endif
+		log_closing("graphics");
 		graphics_exit();
 	}
 
+	log_closing("game files");
 	if (R_SUCCEEDED(rc)) romfsExit();
+	log_closing("all done but the screens and giving back the memory");
 	log_exit();
 	gfxExit();
 	return 0;
