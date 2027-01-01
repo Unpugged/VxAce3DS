@@ -3,6 +3,11 @@
 What changed in the VxAce3DS runtime, newest first. Every change gets a line here when it is
 committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RESULTS.md).
 
+## Unreleased
+
+- Built from PugRpgRuntime: the bottom screen, loading screen, screenshots, save folder and memory allocators are no longer
+  copies here. The compiled code is identical to before. Line 1 of the log also names the shared code's commit.
+
 ## Stable v4 (vxace3ds_pnc_exit-check_2, 2026-12-31)
 
 Princess & Conquest on hardware: the map zoom works, scripts are faster, the world map has its ground, and the game
