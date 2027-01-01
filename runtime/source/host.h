@@ -1,9 +1,5 @@
 #pragma once
-/* What the bottom-screen code needs from the engine it runs in.
- *
- * controls, ctlpanel, loadscreen, bootpug, screenshot, savepath, heap, pagealloc and padart.bin are in the PugRpgRuntime
- * repo, which VxAce3DS and RpgMV3DS both build from (PUG_DIR in the Makefile). Only this
- * header (and host.c in RpgMV3DS) is each engine's own. */
+/* What the shared code (the PugRpgRuntime repo, PUG_DIR in the Makefile) needs from the engine it runs in. */
 #include <3ds.h>
 #include <stdbool.h>
 
@@ -12,7 +8,14 @@
 #include "vlgothic_bin.h"
 #include "worker.h"
 
+#define HOST_NAME "VxAce3DS"
+#define HOST_GAMES "VX Ace"
 #define HOST_DIR "sdmc:/rpgcia/vxace3ds"   /* loading times, autoinput.txt */
+#define HOST_SECOND_LOG "profile"   /* kept from earlier launches like log.txt */
+/* Linear (GPU) memory (start.c): textures, vertex buffers and the screens; bitmaps' pixels and Ruby objects are in the main
+ * heap. In the 64 MB memory mode, 20 MB here starved the main heap (NoMemoryError), and only ~6 MB was in use. */
+#define HOST_LINEAR     (12 * 1024 * 1024)   /* 64 MB memory mode */
+#define HOST_LINEAR_BIG (32 * 1024 * 1024)   /* 124 MB */
 #define HOST_ZOOM 1                        /* the map can be zoomed (rgss/zoom.c) */
 float host_zoom_factor(int zoom);          /* how many times bigger a zoom setting (controls.h) makes it */
 #define HOST_RGSS 1                        /* controls.c also works out RGSS3's own keys */
@@ -34,3 +37,6 @@ static inline bool host_touch(int* x, int* y)
 
 /* A panel opens (it then scans the buttons itself) or closes. */
 static inline void host_pause(bool on) { if (on) worker_wait(); /* aptMainLoop may hand the GPU to the HOME Menu */ }
+
+/* The loading screen is over. */
+void host_loading_done(void);
