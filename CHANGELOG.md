@@ -5,6 +5,10 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased
 
+- Start-up, closing, the log and the build and emulator scripts come from PugRpgRuntime. After pulling this, delete
+  `runtime/build` once: its old dependency files point at the moved sources.
+- Fixed: builds with `HEAPCHECK=1` lost the `calloc` wrapper (a missing space in the linker options), so they used memory
+  differently from normal builds. That includes the test build that became stable v4.
 - Built from PugRpgRuntime: the bottom screen, loading screen, screenshots, save folder and memory allocators are no longer
   copies here. The compiled code is identical to before. Line 1 of the log also names the shared code's commit.
 

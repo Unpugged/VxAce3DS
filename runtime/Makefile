@@ -77,10 +77,10 @@ endif
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
-# HEAPCHECK=1: a test build that watches the system's list of free memory (source/heapcheck.h). Delete build/ after changing it.
+# HEAPCHECK=1: a test build that watches the system's list of free memory (PugRpgRuntime's heapcheck.h). Delete build/ after changing it.
 ifneq ($(HEAPCHECK),)
 CFLAGS	+=	-DHEAPCHECK=$(HEAPCHECK)
-HEAPCHECK_WRAP	:=	-Wl,--wrap=svcControlMemory
+HEAPCHECK_WRAP	:=	,--wrap=svcControlMemory
 endif
 
 ASFLAGS	:=	-g $(ARCH)
