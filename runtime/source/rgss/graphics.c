@@ -18,6 +18,7 @@
 #include "controls.h"
 #include "ctlpanel.h"
 #include "heapcheck.h"
+#include "perf.h"
 #include "loadscreen.h"
 #include "jit.h"
 #include "log.h"
@@ -952,20 +953,27 @@ static void timing_log(void)
 bool graphics_update(void)
 {
 	u64 t0 = svcGetSystemTick();
+	perf_where = "(waiting for the last frame: helper thread, GPU, screen)";
 	worker_wait();   /* aptMainLoop may hand the GPU to the HOME Menu */
 	heapcheck("after the scripts, before the HOME Menu");
 	t_helper += job.ticks;
+	PerfFrame pf = { .script = t_last_end ? t0 - t_last_end : 0, .helper = job.ticks, .gpu_ms = C3D_GetDrawingTime() };
 	job.ticks = 0;
 	if (!aptMainLoop()) return false;
 	if (t_last_end) t_script += t0 - t_last_end;
 	loadscreen_frame(t_last_end ? (double)(t0 - t_last_end) * 1000.0 / SYSCLOCK_ARM11 : 1e9);
 	begin_frame();
 	u64 t1 = svcGetSystemTick();
+	perf_where = "(listing what to draw)";
 	if (!frozen) record_scene();
 	submit_frame(!frozen, frozen ? &frozen_tex : &game_tex, NULL, 0, false);
 	t_last_end = svcGetSystemTick();
 	t_wait += t1 - t0;
 	t_build += t_last_end - t1;
+	perf_where = NULL;
+	pf.wait = t1 - t0;
+	pf.draw = t_last_end - t1;
+	perf_frame(&pf);
 	timing_log();
 	prof_frame();
 	frame_count++;

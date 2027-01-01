@@ -17,6 +17,7 @@
 #include "jit.h"
 #include "log.h"
 #include "pagealloc.h"
+#include "perf.h"
 #include "rgss/binding.h"
 #include "rgss/bitmap.h"
 #include "rgss/graphics.h"
@@ -458,8 +459,11 @@ void ruby_run(void)
 	if (mrb->exc) report_exception(mrb);
 	mrb_load_string(mrb, "while $__vx_at_exit && (b = $__vx_at_exit.pop); b.call; end");   /* Kernel#at_exit */
 	if (mrb->exc) report_exception(mrb);
+	perf_exit();   /* it reads mruby's stack */
 	log_closing("Ruby");
 	mrb_close(mrb);
 }
+
+mrb_state* rgss_mrb(void) { return the_mrb; }   /* perf_ruby.c */
 
 #endif /* HAVE_MRUBY */
