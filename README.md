@@ -15,10 +15,11 @@ references `RpgPug.Core` from the parent folder.
 git clone --recurse-submodules https://github.com/Unpugged/RpgPug
 ```
 
-What this runtime has in common with its MV sibling, [RpgMV3DS](https://github.com/Unpugged/RpgMV3DS), will move to
-[PugRpgRuntime](https://github.com/Unpugged/PugRpgRuntime) step by step. Until then the shared files are copies.
+What this runtime has in common with its MV sibling, [RpgMV3DS](https://github.com/Unpugged/RpgMV3DS), moves to
+[PugRpgRuntime](https://github.com/Unpugged/PugRpgRuntime) step by step. The runtime needs that repo next to this one,
+as in RpgPug, or `make PUG_DIR=<path>`.
 
-The runtime builds without RpgPug; clone with `--recurse-submodules` to get mruby.
+To build only the runtime, without RpgPug, get both repos; clone with `--recurse-submodules` to get mruby.
 
 ## Build
 

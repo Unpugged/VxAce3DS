@@ -70,7 +70,7 @@ the X is tapped). The selected tab is the device the game sees:
 Tap a key, then press the 3DS button that should do it. A key can have several buttons, and a button several keys. The
 choices are saved for each game in `sdmc:/rpgcia/controls/<title id>.ini` (plain text; deleting it restores the defaults).
 
-`controls.c` holds the mapping and answers the game's questions (`GetKeyboardState`, `XInputGetState`, RGSS3 keys);
+These files are in PugRpgRuntime, shared with RpgMV3DS: `controls.c` holds the mapping and answers the game's questions (`GetKeyboardState`, `XInputGetState`, RGSS3 keys);
 `ctlpanel.c` draws the panel. `data/padart.bin` is the controller picture, drawn by `tools/make_pad_art.py`.
 
 Keyboard defaults:

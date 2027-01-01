@@ -18,6 +18,12 @@ include $(DEVKITARM)/3ds_rules
 
 TARGET		:=	vxace3ds
 BUILD		:=	build
+# What both engines share: the PugRpgRuntime repo, next to this one in RpgPug. Its source/*.c and data/* are built like our own.
+PUG_DIR		?=	../../PugRpgRuntime
+ifeq ($(BUILD),$(notdir $(CURDIR)))
+else ifeq ($(wildcard $(PUG_DIR)/source/heap.c),)
+$(error "PugRpgRuntime is missing at $(PUG_DIR). In RpgPug: git submodule update --init --recursive (or set PUG_DIR)")
+endif
 SOURCES		:=	source source/rgss
 DATA		:=	data
 INCLUDES	:=	source third_party/stb third_party/minimp3
@@ -96,17 +102,18 @@ export TOPDIR	:=	$(CURDIR)
 
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 			$(foreach dir,$(GRAPHICS),$(CURDIR)/$(dir)) \
-			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+			$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
+			$(abspath $(PUG_DIR)/source) $(abspath $(PUG_DIR)/data)
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+CFILES		:=	$(sort $(notdir $(wildcard source/*.c $(PUG_DIR)/source/*.c))) $(notdir $(wildcard source/rgss/*.c))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 PICAFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
 SHLISTFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.shlist)))
 GFXFILES	:=	$(foreach dir,$(GRAPHICS),$(notdir $(wildcard $(dir)/*.t3s)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+BINFILES	:=	$(sort $(notdir $(wildcard $(DATA)/*.* $(PUG_DIR)/data/*.*)))
 
 ifeq ($(strip $(CPPFILES)),)
 	export LD	:=	$(CC)
@@ -139,7 +146,7 @@ export HFILES	:=	$(PICAFILES:.v.pica=_shbin.h) $(SHLISTFILES:.shlist=_shbin.h) \
 			$(addsuffix .h,$(subst .,_,$(BINFILES))) \
 			$(GFXFILES:.t3s=.h)
 
-export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) -I$(abspath $(PUG_DIR)/source) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
 			-I$(CURDIR)/$(BUILD)
 
