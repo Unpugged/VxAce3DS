@@ -3,8 +3,14 @@
 What changed in the VxAce3DS runtime, newest first. Every change gets a line here when it is
 committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RESULTS.md).
 
-## Unreleased (on master)
+## Stable v4 (vxace3ds_pnc_exit-check_2, 2026-12-31)
 
+Princess & Conquest on hardware: the map zoom works, scripts are faster, the world map has its ground, and the game
+closed from the HOME Menu without a crash.
+
+- A test build (`make HEAPCHECK=1`, `source/heapcheck.h`) reads the system's list of free memory every frame and after
+  every freed block while closing, and logs the first damage, to find the crash on closing. Off in normal builds. The log
+  also notes the HOME Menu and sleep, and how long each save and file write takes.
 - Scripts run faster: a frame of Princess & Conquest's tavern takes 64 ms instead of 81 in Azahar (scripts 57-65 ms
   instead of 75). Not tested on hardware. 92 small cases give the same results interpreted, compiled and in desktop Ruby.
   - In compiled code (`jit.c`, `jit_stubs.s`): array elements, `yield`, variables of the method around a block, optional
