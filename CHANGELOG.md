@@ -5,6 +5,8 @@ committed. Hardware results for each test build are in [TEST_RESULTS.md](TEST_RE
 
 ## Unreleased
 
+- Test builds can record where the time goes (the Record button; `perf_ruby.c` reads the Ruby call stack). Run in Azahar with
+  Princess & Conquest, not on hardware yet. Without a recording running, a frame does one extra check.
 - Start-up, closing, the log and the build and emulator scripts come from PugRpgRuntime. After pulling this, delete
   `runtime/build` once: its old dependency files point at the moved sources.
 - Fixed: builds with `HEAPCHECK=1` lost the `calloc` wrapper (a missing space in the linker options), so they used memory
